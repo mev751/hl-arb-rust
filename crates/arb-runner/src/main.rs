@@ -495,8 +495,9 @@ async fn run_hl_maker_bn_taker_loop(
     let mut hb_count: u64 = 0;
 
     loop {
-        let watchdog_sleep = async {
-            match engine.next_watchdog_deadline_ms() {
+        let watchdog_deadline = engine.next_watchdog_deadline_ms();
+        let watchdog_sleep = async move {
+            match watchdog_deadline {
                 Some(dl) => {
                     let wait_ms = dl.saturating_sub(arb_core::clocks::unix_now_ms());
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
@@ -545,7 +546,7 @@ async fn run_hl_maker_bn_taker_loop(
                         let mut latest_hl: Option<L1Quote> = None;
                         let mut latest_bn: Option<L1Quote> = None;
 
-                        let mut handle_q_ev = |ev: EngineEvent, latest_hl: &mut Option<L1Quote>, latest_bn: &mut Option<L1Quote>| -> Option<EngineEvent> {
+                        let handle_q_ev = |ev: EngineEvent, latest_hl: &mut Option<L1Quote>, latest_bn: &mut Option<L1Quote>| -> Option<EngineEvent> {
                             match ev {
                                 EngineEvent::Quote(q) => {
                                     match q.venue {

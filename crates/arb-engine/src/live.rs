@@ -495,7 +495,7 @@ pub struct HlCancelAction {
     pub cancels: Vec<HlCancelWire>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct HlCancelWire {
     pub a: u64,
     pub o: u64,
