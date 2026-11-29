@@ -443,7 +443,8 @@ async fn run_hl_maker_bn_taker_loop(
         tracing::warn!(error = %e, "Failed initial cleanup of open Hyperliquid orders");
     }
 
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<EngineEvent>(1024);
+    let (priority_tx, mut priority_rx) = tokio::sync::mpsc::channel::<EngineEvent>(512);
+    let (quote_tx, mut quote_rx) = tokio::sync::mpsc::channel::<EngineEvent>(1024);
     let (hl_health_tx, mut hl_health_rx) = tokio::sync::mpsc::channel::<bool>(32);
 
     // 1. Spawn persistent HL WebSocket trade client (`post` action + 20s ping/pong)
@@ -453,10 +454,10 @@ async fn run_hl_maker_bn_taker_loop(
     );
     live_exec.attach_hl_trade_ws(hl_ws_trade);
 
-    let event_tx_hl_health = event_tx.clone();
+    let priority_tx_hl_health = priority_tx.clone();
     tokio::spawn(async move {
         while let Some(healthy) = hl_health_rx.recv().await {
-            if event_tx_hl_health
+            if priority_tx_hl_health
                 .send(EngineEvent::FeedHealth {
                     feed: FeedKind::HlTrade,
                     healthy,
@@ -469,46 +470,132 @@ async fn run_hl_maker_bn_taker_loop(
         }
     });
 
-    // 2. Spawn BN bookTicker WS, HL l2Book WS, and HL private user WS (userFills + orderUpdates)
+    // 2. Spawn BN bookTicker WS, HL l2Book WS (quote channel) & HL private user WS (priority channel)
     spawn_bn_book_ticker_feed(
         config.venues.binance.ws_url.clone(),
         config.strategy.symbol_bn.clone(),
-        event_tx.clone(),
+        quote_tx.clone(),
     );
     spawn_hl_l2book_feed(
         config.venues.hyperliquid.ws_url.clone(),
         config.strategy.symbol_hl.clone(),
-        event_tx.clone(),
+        quote_tx,
     );
     spawn_hl_user_data_feed(
         config.venues.hyperliquid.ws_url.clone(),
         master_wallet,
         config.strategy.symbol_hl.clone(),
-        event_tx,
+        priority_tx,
     );
 
-    info!("Event-driven HL Maker (ALO ~0.29 bps) -> BN Market Taker (4.0 bps) engine started.");
+    info!("Event-driven HL Maker (ALO ~0.29 bps) -> BN Market Taker (4.0 bps) engine started (priority fills + quote coalescing).");
 
     let mut hb_interval = tokio::time::interval(std::time::Duration::from_secs(6));
     hb_interval.tick().await;
     let mut hb_count: u64 = 0;
 
     loop {
+        let watchdog_sleep = async {
+            match engine.next_watchdog_deadline_ms() {
+                Some(dl) => {
+                    let wait_ms = dl.saturating_sub(arb_core::clocks::unix_now_ms());
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
+            biased;
             _ = tokio::signal::ctrl_c() => {
                 info!("Shutdown signal received (Ctrl+C). Canceling HL orders & saving WAL...");
                 engine.shutdown().await?;
                 break;
             }
-            maybe_ev = event_rx.recv() => {
-                match maybe_ev {
+            maybe_pri = priority_rx.recv() => {
+                match maybe_pri {
                     Some(ev) => {
                         if let Err(e) = engine.process_event(ev).await {
-                            tracing::warn!(error = %e, "Engine error processing WS event");
+                            tracing::warn!(error = %e, "Engine error processing priority WS event");
+                        }
+                        while let Ok(ev) = priority_rx.try_recv() {
+                            if let Err(e) = engine.process_event(ev).await {
+                                tracing::warn!(error = %e, "Engine error processing queued priority WS event");
+                            }
                         }
                     }
                     None => {
-                        tracing::error!("All event producers exited unexpectedly; shutting down");
+                        tracing::error!("Priority user-stream producer exited unexpectedly; shutting down");
+                        engine.shutdown().await?;
+                        break;
+                    }
+                }
+            }
+            cancel_res = engine.recv_cancel_result() => {
+                if let Some((oid, res)) = cancel_res {
+                    engine.apply_cancel_result(oid, res);
+                }
+            }
+            _ = watchdog_sleep => {
+                engine.check_cancel_watchdog_pub().await;
+            }
+            maybe_q = quote_rx.recv() => {
+                match maybe_q {
+                    Some(first_ev) => {
+                        let mut latest_hl: Option<L1Quote> = None;
+                        let mut latest_bn: Option<L1Quote> = None;
+
+                        let mut handle_q_ev = |ev: EngineEvent, latest_hl: &mut Option<L1Quote>, latest_bn: &mut Option<L1Quote>| -> Option<EngineEvent> {
+                            match ev {
+                                EngineEvent::Quote(q) => {
+                                    match q.venue {
+                                        arb_core::VenueId::Hyperliquid => *latest_hl = Some(q),
+                                        arb_core::VenueId::BinanceFutures => *latest_bn = Some(q),
+                                    }
+                                    None
+                                }
+                                other => Some(other),
+                            }
+                        };
+
+                        if let Some(non_q) = handle_q_ev(first_ev, &mut latest_hl, &mut latest_bn) {
+                            if let Err(e) = engine.process_event(non_q).await {
+                                tracing::warn!(error = %e, "Engine error processing quote-channel event");
+                            }
+                        }
+                        while let Ok(ev) = quote_rx.try_recv() {
+                            if let Some(non_q) = handle_q_ev(ev, &mut latest_hl, &mut latest_bn) {
+                                if let Err(e) = engine.process_event(non_q).await {
+                                    tracing::warn!(error = %e, "Engine error processing queued quote-channel event");
+                                }
+                            }
+                        }
+
+                        // Drain any priority events before processing coalesced market quotes
+                        while let Ok(pri) = priority_rx.try_recv() {
+                            if let Err(e) = engine.process_event(pri).await {
+                                tracing::warn!(error = %e, "Engine error processing pre-quote priority event");
+                            }
+                        }
+
+                        if let Some(q_bn) = latest_bn {
+                            if let Err(e) = engine.process_event(EngineEvent::Quote(q_bn)).await {
+                                tracing::warn!(error = %e, "Engine error processing coalesced BN quote");
+                            }
+                        }
+                        while let Ok(pri) = priority_rx.try_recv() {
+                            if let Err(e) = engine.process_event(pri).await {
+                                tracing::warn!(error = %e, "Engine error processing inter-quote priority event");
+                            }
+                        }
+                        if let Some(q_hl) = latest_hl {
+                            if let Err(e) = engine.process_event(EngineEvent::Quote(q_hl)).await {
+                                tracing::warn!(error = %e, "Engine error processing coalesced HL quote");
+                            }
+                        }
+                    }
+                    None => {
+                        tracing::error!("All quote producers exited unexpectedly; shutting down");
                         engine.shutdown().await?;
                         break;
                     }

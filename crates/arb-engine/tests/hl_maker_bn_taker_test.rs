@@ -426,11 +426,222 @@ async fn test_hl_maker_bn_taker_cancel_watchdog_reconciles_rest() -> anyhow::Res
         })
         .await?;
 
-    // OrderNotFound during cancel triggers immediate REST query_hl_order reconciliation -> hedged!
+    // OrderNotFound during blocking FeedHealth cancel triggers immediate REST query_hl_order reconciliation -> hedged!
     assert!(engine.active_hl_order().is_none());
     assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(0.3));
     assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(-0.3));
     assert_eq!(exec.query_position(VenueId::BinanceFutures, "SOXLUSDT").await?, dec!(-0.3));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_bn_taker_nonblocking_cancel_ws_fill_priority_and_rest_fallback() -> anyhow::Result<()> {
+    // Part A: Quote-triggered cancel returns OrderNotFound -> stays in 250ms WS grace window
+    // without blocking REST query, then incoming HlUserFill hedges cleanly with zero double-fill.
+    let temp_dir_a = std::env::temp_dir().join(format!("arb_hlmk_wsgrace_a_{}", uuid::Uuid::new_v4()));
+    let wal_a = WalManager::new(&temp_dir_a)?;
+    let exec_a = Arc::new(DryRunExecutor::new());
+    let mut engine_a = HlMakerBnTakerEngine::new(base_config(), base_risk(), wal_a, exec_a.clone());
+    engine_a.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    push_quotes(&mut engine_a, &exec_a, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), now).await?;
+    let ord_a = engine_a.active_hl_order().expect("Entry Buy should rest").clone();
+
+    // Fill happens on exchange in race right before jump-triggered non-blocking cancel
+    exec_a.apply_hl_order_fill_state("xyz:SOXL", ord_a.oid, OrderSide::Buy, dec!(0.3), true);
+    let q_bn_drop = make_quote(
+        VenueId::BinanceFutures,
+        "SOXLUSDT",
+        dec!(33.730),
+        dec!(10),
+        dec!(33.750),
+        dec!(10),
+        now + 300_000_000,
+    );
+    exec_a.update_quote(q_bn_drop.clone());
+    engine_a.process_event(EngineEvent::Quote(q_bn_drop)).await?;
+
+    // OrderNotFound must NOT synchronously reconcile via REST; engine holds 250ms WS grace window
+    assert!(matches!(
+        engine_a.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+    assert!(engine_a.next_watchdog_deadline_ms().is_some());
+    assert_eq!(engine_a.snapshot().pos_hl.net_qty, Decimal::ZERO);
+    assert_eq!(engine_a.snapshot().pos_bn.net_qty, Decimal::ZERO);
+
+    // WS userFills arrives during grace window -> immediate BN hedge, clears active_hl_order
+    engine_a
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord_a.oid,
+            tid: 5001,
+            side: OrderSide::Buy,
+            price: ord_a.price,
+            qty: dec!(0.3),
+            fee: dec!(0.00029),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1001,
+        }))
+        .await?;
+
+    assert!(engine_a.active_hl_order().is_none());
+    assert!(engine_a.next_watchdog_deadline_ms().is_none());
+    assert_eq!(engine_a.snapshot().pos_hl.net_qty, dec!(0.3));
+    assert_eq!(engine_a.snapshot().pos_bn.net_qty, dec!(-0.3));
+
+    // Watchdog check afterwards is a safe no-op (no double hedge)
+    engine_a.check_cancel_watchdog_pub().await;
+    assert_eq!(engine_a.snapshot().pos_bn.net_qty, dec!(-0.3));
+    let _ = std::fs::remove_dir_all(&temp_dir_a);
+
+    // Part B: If WS userFills is absent beyond the 250ms grace window, watchdog REST fallback hedges!
+    let temp_dir_b = std::env::temp_dir().join(format!("arb_hlmk_wsgrace_b_{}", uuid::Uuid::new_v4()));
+    let wal_b = WalManager::new(&temp_dir_b)?;
+    let exec_b = Arc::new(DryRunExecutor::new());
+    let mut engine_b = HlMakerBnTakerEngine::new(base_config(), base_risk(), wal_b, exec_b.clone());
+    engine_b.set_all_feeds_healthy(true);
+
+    let now_b = unix_now_ns();
+    push_quotes(&mut engine_b, &exec_b, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), now_b).await?;
+    let ord_b = engine_b.active_hl_order().expect("Entry Buy should rest").clone();
+
+    exec_b.apply_hl_order_fill_state("xyz:SOXL", ord_b.oid, OrderSide::Buy, dec!(0.3), true);
+    let q_bn_drop_b = make_quote(
+        VenueId::BinanceFutures,
+        "SOXLUSDT",
+        dec!(33.730),
+        dec!(10),
+        dec!(33.750),
+        dec!(10),
+        now_b + 300_000_000,
+    );
+    exec_b.update_quote(q_bn_drop_b.clone());
+    engine_b.process_event(EngineEvent::Quote(q_bn_drop_b)).await?;
+    assert_eq!(engine_b.snapshot().pos_bn.net_qty, Decimal::ZERO);
+
+    tokio::time::sleep(std::time::Duration::from_millis(265)).await;
+    engine_b.check_cancel_watchdog_pub().await;
+
+    assert!(engine_b.active_hl_order().is_none());
+    assert_eq!(engine_b.snapshot().pos_hl.net_qty, dec!(0.3));
+    assert_eq!(engine_b.snapshot().pos_bn.net_qty, dec!(-0.3));
+    assert_eq!(exec_b.query_position(VenueId::BinanceFutures, "SOXLUSDT").await?, dec!(-0.3));
+
+    let _ = std::fs::remove_dir_all(&temp_dir_b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_bn_taker_subsecond_impulse_jump_guard() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_impulse_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.reprice_cooldown_ms = 5000;
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // t=0: HL 34.700/34.720, BN 34.800/34.820 (mid = 34.81) -> rests Entry Buy @ 34.713
+    push_quotes(&mut engine, &exec, dec!(34.700), dec!(34.720), dec!(34.800), dec!(34.820), now).await?;
+    let ord = engine.active_hl_order().expect("Entry Buy should rest").clone();
+    assert_eq!(ord.side, OrderSide::Buy);
+
+    // t+100ms: BN ticks up to 34.840/34.860 (mid = 34.85, +11.5 bps)
+    let q_peak = make_quote(
+        VenueId::BinanceFutures,
+        "SOXLUSDT",
+        dec!(34.840),
+        dec!(10),
+        dec!(34.860),
+        dec!(10),
+        now + 100_000_000,
+    );
+    exec.update_quote(q_peak.clone());
+    engine.process_event(EngineEvent::Quote(q_peak)).await?;
+    assert!(matches!(
+        engine.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Resting)
+    ));
+
+    // t+250ms: BN drops to 34.760/34.780 (mid = 34.77) -> only -11.5 bps vs t=0,
+    // but -23.0 bps from the 100ms rolling peak (34.85) -> must pull resting Buy immediately!
+    let q_drop = make_quote(
+        VenueId::BinanceFutures,
+        "SOXLUSDT",
+        dec!(34.760),
+        dec!(10),
+        dec!(34.780),
+        dec!(10),
+        now + 250_000_000,
+    );
+    exec.update_quote(q_drop.clone());
+    engine.process_event(EngineEvent::Quote(q_drop)).await?;
+    assert!(matches!(
+        engine.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_bn_taker_instant_exit_quote_despite_reprice_cooldown() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_exitcd_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.reprice_cooldown_ms = 2000;
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), now).await?;
+    let ord = engine.active_hl_order().expect("Entry Buy should rest").clone();
+
+    // Entry fills shortly after placement
+    exec.apply_hl_order_fill_state("xyz:SOXL", ord.oid, OrderSide::Buy, dec!(0.3), true);
+    engine
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            tid: 6001,
+            side: OrderSide::Buy,
+            price: ord.price,
+            qty: dec!(0.3),
+            fee: dec!(0.00029),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1001,
+        }))
+        .await?;
+    assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(0.3));
+    assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(-0.3));
+
+    // Only 100ms later (well inside reprice_cooldown_ms=2000), exit quote must be placed immediately!
+    push_quotes(
+        &mut engine,
+        &exec,
+        dec!(33.740),
+        dec!(33.760),
+        dec!(33.760),
+        dec!(33.780),
+        now + 100_000_000,
+    )
+    .await?;
+
+    let exit_ord = engine
+        .active_hl_order()
+        .expect("Exit Sell should be placed immediately without waiting reprice_cooldown_ms");
+    assert_eq!(exit_ord.side, OrderSide::Sell);
+    assert!(exit_ord.reduce_only);
+    assert_eq!(engine.state(), StrategyState::QuotingExit);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())

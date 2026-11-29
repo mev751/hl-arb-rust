@@ -148,8 +148,8 @@ impl HlWsTradeClient {
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), resp_rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(ExecutionError::Network(
-                "HL trade WS response channel dropped".to_string(),
+            Ok(Err(_)) => Err(ExecutionError::Timeout(
+                "HL trade WS response channel dropped while request in flight".to_string(),
             )),
             Err(_) => {
                 self.pending.lock().remove(&id);

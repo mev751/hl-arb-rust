@@ -17,7 +17,14 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 const CANCEL_WATCHDOG_MS: u64 = 3000;
+const ORDER_NOT_FOUND_WS_GRACE_MS: u64 = 250;
 const SEEN_TRADES_CAP: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MomentumWindow {
+    down_impulse_bps: Decimal,
+    up_impulse_bps: Decimal,
+}
 
 #[derive(Debug, Clone)]
 pub struct ActiveHlOrder {
@@ -82,7 +89,7 @@ impl RoundAccumulator {
 /// Event-driven reversed-leg arbitrage engine implementing:
 /// - Entry: Hyperliquid ALO Post-Only Maker (~0.29 bps) -> Binance USD-M Market Taker (~20ms, 4.0 bps)
 /// - Exit:  Hyperliquid ALO Post-Only Maker (~0.29 bps) -> Binance USD-M Market Taker (~20ms, 4.0 bps)
-pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized> {
+pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized + 'static> {
     config: StrategyConfig,
     risk: RiskManager,
     wal: Mutex<WalManager>,
@@ -94,7 +101,9 @@ pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized> {
     feeds: FeedHealthState,
 
     active_hl_order: Option<ActiveHlOrder>,
-    last_order_action_ms: u64,
+    last_place_ms: u64,
+    cancel_res_tx: tokio::sync::mpsc::UnboundedSender<(u64, Result<(), ExecutionError>)>,
+    cancel_res_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Result<(), ExecutionError>)>,
     seen_tids: HashSet<u64>,
     seen_tid_ring: VecDeque<u64>,
     order_accounted_qty: HashMap<u64, Decimal>,
@@ -107,7 +116,7 @@ pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized> {
     last_ema_event_ms: u64,
     latest_mid_basis_bps: Decimal,
 
-    // Extreme 1s price jump guard on Binance mid
+    // Extreme 1.2s rolling-window price impulse guard on Binance mid
     bn_mid_hist: VecDeque<(u64, Decimal)>,
     last_hist_event_ms: u64,
 
@@ -116,7 +125,7 @@ pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized> {
     first_open_wall_ms: Option<u64>,
 }
 
-impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
+impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
     pub fn new(
         config: StrategyConfig,
         risk: RiskManager,
@@ -124,6 +133,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         executor: Arc<E>,
     ) -> Self {
         let snapshot = EngineSnapshot::new(config.symbol_hl.clone(), config.symbol_bn.clone());
+        let (cancel_res_tx, cancel_res_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             config,
             risk,
@@ -134,7 +144,9 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             bn_quote: None,
             feeds: FeedHealthState::default(),
             active_hl_order: None,
-            last_order_action_ms: 0,
+            last_place_ms: 0,
+            cancel_res_tx,
+            cancel_res_rx,
             seen_tids: HashSet::new(),
             seen_tid_ring: VecDeque::new(),
             order_accounted_qty: HashMap::new(),
@@ -205,7 +217,72 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         self.feeds.hl_user_ok = healthy;
     }
 
+    pub fn next_watchdog_deadline_ms(&self) -> Option<u64> {
+        match self.active_hl_order.as_ref().map(|o| o.phase) {
+            Some(OrderPhase::Canceling { sent_at_ms }) => {
+                Some(sent_at_ms.saturating_add(CANCEL_WATCHDOG_MS).saturating_add(5))
+            }
+            _ => None,
+        }
+    }
+
+    pub async fn check_cancel_watchdog_pub(&mut self) {
+        self.drain_cancel_results();
+        self.check_cancel_watchdog().await;
+        self.refresh_state();
+    }
+
+    pub async fn recv_cancel_result(&mut self) -> Option<(u64, Result<(), ExecutionError>)> {
+        self.cancel_res_rx.recv().await
+    }
+
+    pub fn apply_cancel_result(&mut self, oid: u64, res: Result<(), ExecutionError>) {
+        let Some(ref mut active) = self.active_hl_order else {
+            return;
+        };
+        if active.oid != oid {
+            return;
+        }
+        match res {
+            Ok(()) => {
+                debug!(oid = oid, "Background HL cancel acknowledged; waiting terminal WS status");
+            }
+            Err(ExecutionError::OrderNotFound(msg)) => {
+                // Keep OrderPhase::Canceling with shortened deadline so any in-flight WS userFills
+                // event is consumed first (0ms REST stall) before watchdog falls back to REST.
+                let adjusted = unix_now_ms().saturating_sub(
+                    CANCEL_WATCHDOG_MS.saturating_sub(ORDER_NOT_FOUND_WS_GRACE_MS),
+                );
+                if let OrderPhase::Canceling { ref mut sent_at_ms } = active.phase {
+                    if adjusted < *sent_at_ms {
+                        *sent_at_ms = adjusted;
+                    }
+                } else {
+                    active.phase = OrderPhase::Canceling {
+                        sent_at_ms: adjusted,
+                    };
+                }
+                debug!(
+                    oid = oid,
+                    msg = %msg,
+                    grace_ms = ORDER_NOT_FOUND_WS_GRACE_MS,
+                    "HL cancel returned OrderNotFound; allowing WS grace window before REST fallback"
+                );
+            }
+            Err(e) => {
+                warn!(oid = oid, error = %e, "Background HL cancel failed; retaining Canceling state for watchdog");
+            }
+        }
+    }
+
+    fn drain_cancel_results(&mut self) {
+        while let Ok((oid, res)) = self.cancel_res_rx.try_recv() {
+            self.apply_cancel_result(oid, res);
+        }
+    }
+
     pub async fn process_event(&mut self, event: EngineEvent) -> Result<(), anyhow::Error> {
+        self.drain_cancel_results();
         match event {
             EngineEvent::FeedHealth { feed, healthy } => {
                 self.on_feed_health(feed, healthy).await?;
@@ -236,8 +313,8 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
 
         if !healthy {
             warn!(feed = ?feed, "Feed unhealthy; pulling active Hyperliquid Maker quote and pausing quoting");
-            self.cancel_active_hl_order("feed_unhealthy").await;
-            if feed == FeedKind::HlUser {
+            self.cancel_active_hl_order_blocking("feed_unhealthy").await;
+            if matches!(feed, FeedKind::HlUser | FeedKind::HlTrade) {
                 let _ = self
                     .executor
                     .cancel_hl_all_open_orders(&self.config.symbol_hl)
@@ -251,10 +328,11 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
 
     /// Periodic maintenance tick (watchdog for stuck canceling orders, stale quotes, max hold, residual delta).
     pub async fn on_maintenance_tick(&mut self) -> Result<(), anyhow::Error> {
+        self.drain_cancel_results();
         self.check_cancel_watchdog().await;
         if !self.feeds_are_fresh(unix_now_ms()) && self.active_hl_order.is_some() {
             warn!("Quotes became stale; canceling active Hyperliquid Maker order");
-            self.cancel_active_hl_order("stale_quotes").await;
+            self.spawn_cancel_active_hl_order("stale_quotes").await;
         }
         self.check_max_hold_emergency().await?;
         if self.active_hl_order.is_none() {
@@ -312,17 +390,17 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             _ => return Ok(()),
         };
 
-        let mom_1s_bps = self.update_basis_and_momentum(event_ms, &hl, &bn);
+        let mom = self.update_basis_and_momentum(event_ms, &hl, &bn);
 
         if self.risk.is_halted() || self.snapshot.state == StrategyState::Unwind {
-            self.cancel_active_hl_order("risk_halted_or_unwind").await;
+            self.spawn_cancel_active_hl_order("risk_halted_or_unwind").await;
             self.refresh_state();
             return Ok(());
         }
 
         if !self.feeds.all_ws_ok() || !self.feeds_are_fresh(wall_ms) {
             if self.active_hl_order.is_some() {
-                self.cancel_active_hl_order("feeds_unhealthy_or_stale").await;
+                self.spawn_cancel_active_hl_order("feeds_unhealthy_or_stale").await;
             }
             self.refresh_state();
             return Ok(());
@@ -334,24 +412,31 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             }
         }
 
-        // Extreme 1s price jump guard on Binance mid protects our resting HL Maker order
+        // Extreme 1.2s rolling-window price impulse guard on Binance mid protects our resting HL Maker order
         if let Some(ref active) = self.active_hl_order {
-            let oppose_sell = active.side == OrderSide::Sell && mom_1s_bps > self.config.extreme_jump_bps;
-            let oppose_buy = active.side == OrderSide::Buy && mom_1s_bps < -self.config.extreme_jump_bps;
+            let oppose_sell =
+                active.side == OrderSide::Sell && mom.up_impulse_bps > self.config.extreme_jump_bps;
+            let oppose_buy =
+                active.side == OrderSide::Buy && mom.down_impulse_bps < -self.config.extreme_jump_bps;
             if oppose_sell || oppose_buy {
+                let trig_bps = if oppose_sell {
+                    mom.up_impulse_bps
+                } else {
+                    mom.down_impulse_bps
+                };
                 warn!(
                     side = ?active.side,
-                    mom_1s_bps = %mom_1s_bps,
+                    mom_1s_bps = %trig_bps,
                     limit_bps = %self.config.extreme_jump_bps,
-                    "Extreme 1s BN price jump detected; pulling HL Maker order immediately"
+                    "Extreme 1.2s BN price impulse detected; pulling HL Maker order immediately"
                 );
-                self.cancel_active_hl_order("extreme_price_jump").await;
+                self.spawn_cancel_active_hl_order("extreme_price_jump").await;
                 self.refresh_state();
                 return Ok(());
             }
         }
 
-        let desired = self.compute_desired_quote(&hl, &bn, mom_1s_bps);
+        let desired = self.compute_desired_quote(&hl, &bn, mom);
         self.reconcile_hl_order(desired, wall_ms).await?;
         self.refresh_state();
         Ok(())
@@ -369,7 +454,12 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             && now_wall_ms.saturating_sub(self.feeds.bn_last_quote_wall_ms) <= stale
     }
 
-    fn update_basis_and_momentum(&mut self, event_ms: u64, hl: &L1Quote, bn: &L1Quote) -> Decimal {
+    fn update_basis_and_momentum(
+        &mut self,
+        event_ms: u64,
+        hl: &L1Quote,
+        bn: &L1Quote,
+    ) -> MomentumWindow {
         if let (Some(hl_mid), Some(bn_mid)) = (hl.mid_price(), bn.mid_price()) {
             if let Some(mid_basis) = compute_mid_basis_bps(bn_mid, hl_mid) {
                 self.latest_mid_basis_bps = mid_basis;
@@ -392,7 +482,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
                 }
             }
 
-            if event_ms >= self.last_hist_event_ms + 100 || self.bn_mid_hist.is_empty() {
+            if event_ms >= self.last_hist_event_ms + 50 || self.bn_mid_hist.is_empty() {
                 self.bn_mid_hist.push_back((event_ms, bn_mid));
                 self.last_hist_event_ms = event_ms;
                 while self.bn_mid_hist.len() > 1 {
@@ -406,13 +496,24 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
                 }
             }
 
-            if let Some(&(_, old_mid)) = self.bn_mid_hist.front() {
-                if bn_mid > Decimal::ZERO {
-                    return ((bn_mid - old_mid) / bn_mid) * dec!(10_000);
+            if bn_mid > Decimal::ZERO {
+                let mut max_mid = bn_mid;
+                let mut min_mid = bn_mid;
+                for &(_, p) in &self.bn_mid_hist {
+                    if p > max_mid {
+                        max_mid = p;
+                    }
+                    if p < min_mid {
+                        min_mid = p;
+                    }
                 }
+                return MomentumWindow {
+                    down_impulse_bps: ((bn_mid - max_mid) / bn_mid) * dec!(10_000),
+                    up_impulse_bps: ((bn_mid - min_mid) / bn_mid) * dec!(10_000),
+                };
             }
         }
-        Decimal::ZERO
+        MomentumWindow::default()
     }
 
     fn effective_mode1_thresholds(&self) -> (Decimal, Decimal) {
@@ -437,7 +538,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         &self,
         hl: &L1Quote,
         bn: &L1Quote,
-        mom_1s_bps: Decimal,
+        mom: MomentumWindow,
     ) -> Option<DesiredQuote> {
         let tick = self.config.hl_tick_size;
         let max_dist = Decimal::from(self.config.max_quote_dist_ticks) * tick;
@@ -453,7 +554,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         // 1A: Exit Mode 1 (Long HL, Short BN): Sell HL Maker (reduce_only = true)
         if pos_hl > Decimal::ZERO
             && (pos_hl.abs() >= self.config.bn_step_size || !pos_bn.is_zero())
-            && mom_1s_bps <= self.config.extreme_jump_bps
+            && mom.up_impulse_bps <= self.config.extreme_jump_bps
         {
             let (_, eff_exit_bps) = self.effective_mode1_thresholds();
             let denom = Decimal::ONE + eff_exit_bps / bps_denom;
@@ -479,7 +580,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         // 1B: Exit Mode 2 (Short HL, Long BN): Buy HL Maker (reduce_only = true)
         if pos_hl < Decimal::ZERO
             && (pos_hl.abs() >= self.config.bn_step_size || !pos_bn.is_zero())
-            && mom_1s_bps >= -self.config.extreme_jump_bps
+            && mom.down_impulse_bps >= -self.config.extreme_jump_bps
         {
             let (_, eff_rev_exit_bps) = self.effective_mode2_thresholds();
             let denom = Decimal::ONE + eff_rev_exit_bps / bps_denom;
@@ -515,7 +616,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             let entry_qty = self.compute_chunk_qty(hl.bid_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
-                && mom_1s_bps >= -self.config.extreme_jump_bps
+                && mom.down_impulse_bps >= -self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
                 let (eff_entry_bps, _) = self.effective_mode1_thresholds();
@@ -541,7 +642,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             let entry_qty = self.compute_chunk_qty(hl.ask_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
-                && mom_1s_bps <= self.config.extreme_jump_bps
+                && mom.up_impulse_bps <= self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
                 let (eff_rev_entry_bps, _) = self.effective_mode2_thresholds();
@@ -574,19 +675,19 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
 
         match (&self.active_hl_order, &desired) {
             (Some(active), None) => {
-                if now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms {
+                if now_ms.saturating_sub(self.last_place_ms) >= self.config.reprice_cooldown_ms {
                     debug!(
                         oid = active.oid,
                         "Desired quote cleared; canceling resting HL Maker order"
                     );
-                    self.cancel_active_hl_order("out_of_range").await;
+                    self.spawn_cancel_active_hl_order("out_of_range").await;
                 }
             }
             (Some(active), Some(want)) => {
                 let price_changed = (active.price - want.price).abs() >= tick;
                 let side_changed = active.side != want.side || active.is_entry != want.is_entry;
                 if (side_changed || price_changed)
-                    && now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms
+                    && now_ms.saturating_sub(self.last_place_ms) >= self.config.reprice_cooldown_ms
                 {
                     debug!(
                         oid = active.oid,
@@ -594,11 +695,11 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
                         new_px = %want.price,
                         "Repricing HL Maker order (cancel-first)"
                     );
-                    self.cancel_active_hl_order("reprice").await;
+                    self.spawn_cancel_active_hl_order("reprice").await;
                 }
             }
             (None, Some(want)) => {
-                if now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms {
+                if now_ms.saturating_sub(self.last_place_ms) >= self.config.reprice_cooldown_ms {
                     self.place_hl_post_only(want, now_ms).await?;
                 }
             }
@@ -608,7 +709,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
     }
 
     async fn place_hl_post_only(&mut self, want: &DesiredQuote, now_ms: u64) -> Result<(), anyhow::Error> {
-        self.last_order_action_ms = now_ms;
+        self.last_place_ms = now_ms;
 
         match self
             .executor
@@ -674,6 +775,30 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
                     "HL ALO rejected due to $10 minimum value; skipping without risk penalty"
                 );
             }
+            Err(ExecutionError::Timeout(msg)) => {
+                warn!(
+                    error = %msg,
+                    side = ?want.side,
+                    price = %want.price,
+                    "HL ALO submission timed out/disconnected in-flight; sweeping symbol open orders on HL"
+                );
+                let _ = self
+                    .executor
+                    .cancel_hl_all_open_orders(&self.config.symbol_hl)
+                    .await;
+            }
+            Err(ExecutionError::Rejected(msg)) if msg.to_lowercase().contains("duplicate nonce") => {
+                warn!(
+                    error = %msg,
+                    side = ?want.side,
+                    price = %want.price,
+                    "HL ALO rejected with duplicate nonce; sweeping symbol open orders without risk penalty"
+                );
+                let _ = self
+                    .executor
+                    .cancel_hl_all_open_orders(&self.config.symbol_hl)
+                    .await;
+            }
             Err(e) => {
                 warn!(error = %e, "Failed to place HL ALO order");
                 self.risk.record_failure(e.to_string());
@@ -682,7 +807,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         Ok(())
     }
 
-    async fn cancel_active_hl_order(&mut self, reason: &str) {
+    async fn spawn_cancel_active_hl_order(&mut self, reason: &str) {
         let Some(mut active) = self.active_hl_order.take() else {
             return;
         };
@@ -692,7 +817,38 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         }
 
         let now_ms = unix_now_ms();
-        self.last_order_action_ms = now_ms;
+        if reason == "extreme_price_jump" {
+            self.last_place_ms = now_ms;
+        }
+        active.phase = OrderPhase::Canceling { sent_at_ms: now_ms };
+        let oid = active.oid;
+        self.active_hl_order = Some(active);
+
+        debug!(oid = oid, reason = reason, "Spawning non-blocking cancel for HL Maker order");
+        let exec = self.executor.clone();
+        let sym = self.config.symbol_hl.clone();
+        let tx = self.cancel_res_tx.clone();
+        tokio::spawn(async move {
+            let res = exec.cancel_hl_order(&sym, oid).await;
+            let _ = tx.send((oid, res));
+        });
+        tokio::task::yield_now().await;
+        self.drain_cancel_results();
+    }
+
+    async fn cancel_active_hl_order_blocking(&mut self, reason: &str) {
+        let Some(mut active) = self.active_hl_order.take() else {
+            return;
+        };
+        if matches!(active.phase, OrderPhase::Canceling { .. }) {
+            self.active_hl_order = Some(active);
+            return;
+        }
+
+        let now_ms = unix_now_ms();
+        if reason == "extreme_price_jump" {
+            self.last_place_ms = now_ms;
+        }
 
         match self
             .executor
@@ -989,6 +1145,8 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
                 Some(ArbDirection::LongSpread)
             };
             self.first_open_wall_ms = Some(unix_now_ms());
+            // Allow placing reduce_only exit quote immediately without waiting reprice_cooldown_ms
+            self.last_place_ms = 0;
         }
 
         let is_entry = match self.round.direction {
@@ -1184,6 +1342,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
         self.round.total_fees += fill.fee;
         self.snapshot.pos_bn.apply_fill(&fill);
         self.maybe_finalize_round()?;
+        self.refresh_state();
 
         let wal = self.wal.lock();
         wal.save_state(&self.snapshot)?;
@@ -1282,7 +1441,7 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             max_hold_secs = self.config.max_hold_secs,
             "Max hold duration exceeded; executing Taker emergency close"
         );
-        self.cancel_active_hl_order("max_hold_close").await;
+        self.cancel_active_hl_order_blocking("max_hold_close").await;
         let _ = self
             .executor
             .cancel_hl_all_open_orders(&self.config.symbol_hl)
@@ -1421,6 +1580,8 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             outcome, net_pnl, gross_pnl, fees
         );
 
+        self.round.reset();
+        self.refresh_state();
         {
             let mut wal = self.wal.lock();
             wal.log_trade(&trade)?;
@@ -1429,7 +1590,6 @@ impl<E: ExecutionClient + ?Sized> HlMakerBnTakerEngine<E> {
             self.snapshot.total_realized_pnl_usdt += net_pnl;
             wal.save_state(&self.snapshot)?;
         }
-        self.round.reset();
         Ok(())
     }
 

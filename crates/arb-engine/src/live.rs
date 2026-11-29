@@ -769,33 +769,11 @@ impl LiveExecutor {
         Ok((payload, nonce))
     }
 
-    async fn send_hl_action(&self, payload: serde_json::Value) -> Result<serde_json::Value, ExecutionError> {
-        let ws_opt = self.hl_trade_ws.read().clone();
-        if let Some(ws) = ws_opt {
-            if ws.is_healthy() {
-                match ws.post_action(payload.clone(), 5000).await {
-                    Ok(resp_json) => return Ok(resp_json),
-                    Err(ExecutionError::Network(err)) => {
-                        warn!(
-                            error = %err,
-                            "HL WS post transport failed before delivery; falling back to REST /exchange"
-                        );
-                    }
-                    Err(ExecutionError::Timeout(err)) => {
-                        warn!(
-                            error = %err,
-                            "HL WS post timed out after 5000ms; falling back to REST /exchange"
-                        );
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-        }
-
+    async fn send_hl_action_rest(&self, payload: &serde_json::Value) -> Result<serde_json::Value, ExecutionError> {
         let resp = self
             .http
             .post(format!("{}/exchange", self.config.hl_rest_url))
-            .json(&payload)
+            .json(payload)
             .send()
             .await
             .map_err(|e| ExecutionError::Network(format!("HL /exchange network error: {}", e)))?;
@@ -816,6 +794,33 @@ impl LiveExecutor {
         serde_json::from_str(&body).map_err(|e| {
             ExecutionError::Other(format!("Parse HL json response failed: {}, body: {}", e, body))
         })
+    }
+
+    async fn send_hl_action(&self, payload: serde_json::Value) -> Result<serde_json::Value, ExecutionError> {
+        let ws_opt = self.hl_trade_ws.read().clone();
+        if let Some(ws) = ws_opt {
+            if ws.is_healthy() {
+                match ws.post_action(payload.clone(), 5000).await {
+                    Ok(resp_json) => return Ok(resp_json),
+                    Err(ExecutionError::Network(err)) => {
+                        warn!(
+                            error = %err,
+                            "HL WS post failed before send; falling back to REST /exchange"
+                        );
+                    }
+                    Err(ExecutionError::Timeout(err)) => {
+                        warn!(
+                            error = %err,
+                            "HL WS post timed out / in-flight disconnect; skipping REST replay to avoid duplicate nonce"
+                        );
+                        return Err(ExecutionError::Timeout(err));
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+
+        self.send_hl_action_rest(&payload).await
     }
 }
 
@@ -1620,12 +1625,22 @@ impl ExecutionClient for LiveExecutor {
 
     async fn cancel_hl_order(&self, symbol: &str, oid: u64) -> Result<(), ExecutionError> {
         let (asset_id, _) = self.resolve_hl_asset_info(symbol).await?;
-        let (payload, _) = self.build_signed_hl_cancel_payload(vec![HlCancelWire {
-            a: asset_id,
-            o: oid,
-        }])?;
+        let cancel_wire = vec![HlCancelWire { a: asset_id, o: oid }];
+        let (payload, _) = self.build_signed_hl_cancel_payload(cancel_wire.clone())?;
 
-        let resp_json = self.send_hl_action(payload).await?;
+        let resp_json = match self.send_hl_action(payload).await {
+            Ok(v) => v,
+            Err(ExecutionError::Timeout(err)) => {
+                warn!(
+                    oid = oid,
+                    error = %err,
+                    "HL cancel WS post in-flight/timed out; re-signing cancel with fresh nonce via REST"
+                );
+                let (retry_payload, _) = self.build_signed_hl_cancel_payload(cancel_wire)?;
+                self.send_hl_action_rest(&retry_payload).await?
+            }
+            Err(e) => return Err(e),
+        };
         if resp_json.get("status").and_then(|v| v.as_str()) != Some("ok") {
             return Err(ExecutionError::Rejected(format!(
                 "HL cancel rejected: {}",
@@ -1710,8 +1725,20 @@ impl ExecutionClient for LiveExecutor {
         }
 
         info!(symbol = symbol, count = cancels.len(), "Canceling open Hyperliquid orders for symbol");
-        let (payload, _) = self.build_signed_hl_cancel_payload(cancels)?;
-        let resp_json = self.send_hl_action(payload).await?;
+        let (payload, _) = self.build_signed_hl_cancel_payload(cancels.clone())?;
+        let resp_json = match self.send_hl_action(payload).await {
+            Ok(v) => v,
+            Err(ExecutionError::Timeout(err)) => {
+                warn!(
+                    symbol = symbol,
+                    error = %err,
+                    "HL batch cancel WS post in-flight/timed out; re-signing batch cancel with fresh nonce via REST"
+                );
+                let (retry_payload, _) = self.build_signed_hl_cancel_payload(cancels)?;
+                self.send_hl_action_rest(&retry_payload).await?
+            }
+            Err(e) => return Err(e),
+        };
         if resp_json.get("status").and_then(|v| v.as_str()) != Some("ok") {
             return Err(ExecutionError::Rejected(format!(
                 "HL batch cancel rejected: {}",
@@ -2032,5 +2059,28 @@ mod tests {
         assert_eq!(payload["action"]["cancels"][0]["a"], 110107);
         assert_eq!(payload["action"]["cancels"][0]["o"], 123456789);
         assert!(payload["signature"]["r"].as_str().unwrap().starts_with("0x"));
+    }
+
+    #[test]
+    fn test_next_nonce_strictly_monotonic() {
+        let config = LiveExecutorConfig {
+            bn_api_key: "dummy".into(),
+            bn_api_secret: "dummy".into(),
+            bn_rest_url: "http://dummy".into(),
+            bn_ws_url: "ws://dummy".into(),
+            hl_private_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            hl_wallet: "0x54ca605d37b1ef9ff7b131239a54e78fa2b24dc9".into(),
+            hl_rest_url: "http://dummy".into(),
+            hl_ws_url: "ws://dummy".into(),
+            hl_is_mainnet: true,
+            hl_dex: "xyz".into(),
+        };
+        let executor = LiveExecutor::new(config).unwrap();
+        let mut prev = executor.next_nonce();
+        for _ in 0..500 {
+            let cur = executor.next_nonce();
+            assert!(cur > prev, "Expected strictly monotonic nonce: prev={} cur={}", prev, cur);
+            prev = cur;
+        }
     }
 }
