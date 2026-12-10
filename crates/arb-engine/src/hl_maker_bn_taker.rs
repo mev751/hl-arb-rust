@@ -1375,12 +1375,16 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
     }
 
     async fn emergency_flatten_unhedged_hl(&mut self, reason: &str) -> Result<(), anyhow::Error> {
-        self.cancel_active_hl_order_blocking(reason).await;
+        if let Some(active) = self.active_hl_order.take() {
+            let _ = self
+                .executor
+                .cancel_hl_order(&self.config.symbol_hl, active.oid)
+                .await;
+        }
         let _ = self
             .executor
             .cancel_hl_all_open_orders(&self.config.symbol_hl)
             .await;
-        self.active_hl_order = None;
 
         let pos_hl = self.snapshot.pos_hl.net_qty;
         let delta = pos_hl + self.snapshot.pos_bn.net_qty;
