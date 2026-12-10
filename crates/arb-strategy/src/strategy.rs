@@ -56,6 +56,8 @@ pub struct StrategyConfig {
     pub adaptive_reverse_entry_delta_bps: Decimal,
     #[serde(default = "default_adaptive_reverse_exit_delta_bps")]
     pub adaptive_reverse_exit_delta_bps: Decimal,
+    #[serde(default)]
+    pub blackout_windows_utc: Vec<String>,
 }
 
 fn default_execution_mode() -> String {
@@ -149,11 +151,48 @@ impl Default for StrategyConfig {
             reverse_exit_spread_bps: default_reverse_exit_spread_bps(),
             adaptive_reverse_entry_delta_bps: default_adaptive_reverse_entry_delta_bps(),
             adaptive_reverse_exit_delta_bps: default_adaptive_reverse_exit_delta_bps(),
+            blackout_windows_utc: Vec::new(),
         }
     }
 }
 
+fn parse_hhmm_minutes(s: &str) -> Option<u32> {
+    let (h_str, m_str) = s.trim().split_once(':')?;
+    let h: u32 = h_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+fn parse_hhmm_window(spec: &str) -> Option<(u32, u32)> {
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    Some((parse_hhmm_minutes(start_s)?, parse_hhmm_minutes(end_s)?))
+}
+
 impl StrategyConfig {
+    /// Returns true if `wall_ms` (UTC unix timestamp in ms) falls inside any configured `[start, end)` UTC HH:MM-HH:MM blackout window.
+    pub fn is_in_blackout_utc_ms(&self, wall_ms: u64) -> bool {
+        if self.blackout_windows_utc.is_empty() {
+            return false;
+        }
+        let mins = (((wall_ms / 1000) % 86_400) / 60) as u32;
+        self.blackout_windows_utc.iter().any(|spec| {
+            let Some((start, end)) = parse_hhmm_window(spec) else {
+                return false;
+            };
+            if start < end {
+                mins >= start && mins < end
+            } else if start > end {
+                mins >= start || mins < end
+            } else {
+                false
+            }
+        })
+    }
+
     pub fn effective_mode1_thresholds(&self, ema_basis_bps: Option<f64>) -> (Decimal, Decimal) {
         if self.adaptive_baseline {
             if let Some(ema_f) = ema_basis_bps {
@@ -572,5 +611,33 @@ mod tests {
         };
         assert!(strategy.on_fill(&fill_bn).is_none());
         assert_eq!(strategy.state(), StrategyState::Open);
+    }
+
+    #[test]
+    fn test_blackout_windows_utc_matching() {
+        let mut cfg = StrategyConfig {
+            blackout_windows_utc: vec![
+                "08:59-09:05".into(),
+                "14:28-14:36".into(),
+                "23:55-00:05".into(),
+            ],
+            ..Default::default()
+        };
+        let utc_ms = |h: u64, m: u64, s: u64| -> u64 {
+            (1_700_000_000 / 86_400 * 86_400 + h * 3600 + m * 60 + s) * 1000
+        };
+
+        assert!(!cfg.is_in_blackout_utc_ms(utc_ms(8, 58, 59)));
+        assert!(cfg.is_in_blackout_utc_ms(utc_ms(8, 59, 0)));
+        assert!(cfg.is_in_blackout_utc_ms(utc_ms(9, 4, 59)));
+        assert!(!cfg.is_in_blackout_utc_ms(utc_ms(9, 5, 0)));
+
+        assert!(cfg.is_in_blackout_utc_ms(utc_ms(14, 30, 0)));
+        assert!(cfg.is_in_blackout_utc_ms(utc_ms(23, 59, 59)));
+        assert!(cfg.is_in_blackout_utc_ms(utc_ms(0, 0, 0)));
+        assert!(!cfg.is_in_blackout_utc_ms(utc_ms(0, 5, 0)));
+
+        cfg.blackout_windows_utc.clear();
+        assert!(!cfg.is_in_blackout_utc_ms(utc_ms(9, 0, 0)));
     }
 }

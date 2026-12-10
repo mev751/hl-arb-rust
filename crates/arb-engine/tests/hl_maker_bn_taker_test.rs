@@ -62,6 +62,7 @@ fn base_config() -> StrategyConfig {
         reverse_exit_spread_bps: dec!(7.0),
         adaptive_reverse_entry_delta_bps: dec!(18.0),
         adaptive_reverse_exit_delta_bps: dec!(0.0),
+        blackout_windows_utc: vec![],
     }
 }
 
@@ -639,6 +640,135 @@ async fn test_hl_maker_bn_taker_instant_exit_quote_despite_reprice_cooldown() ->
     let exit_ord = engine
         .active_hl_order()
         .expect("Exit Sell should be placed immediately without waiting reprice_cooldown_ms");
+    assert_eq!(exit_ord.side, OrderSide::Sell);
+    assert!(exit_ord.reduce_only);
+    assert_eq!(engine.state(), StrategyState::QuotingExit);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_bn_taker_emergency_hl_unwind_on_bn_margin_error() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_emgunwind_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.entry_spread_bps = dec!(32.0);
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // Mode 2 Entry Sell rests @ 33.821
+    push_quotes(&mut engine, &exec, dec!(33.820), dec!(33.840), dec!(33.740), dec!(33.760), now).await?;
+    let ord = engine.active_hl_order().expect("Mode 2 ALO Sell should rest").clone();
+
+    // Inject non-retryable Binance -2019 insufficient margin error before HL fill arrives
+    exec.force_bn_market_api_error(-2019, "Margin is insufficient.");
+    exec.apply_hl_order_fill_state("xyz:SOXL", ord.oid, OrderSide::Sell, dec!(0.3), true);
+    engine
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            tid: 7001,
+            side: OrderSide::Sell,
+            price: ord.price,
+            qty: dec!(0.3),
+            fee: dec!(0.000292),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1001,
+        }))
+        .await?;
+
+    // Should abort BN retries immediately, trip breaker to Halted, and flatten HL via IOC Buy
+    assert_eq!(engine.state(), StrategyState::Halted);
+    assert_eq!(engine.snapshot().pos_hl.net_qty, Decimal::ZERO);
+    assert_eq!(engine.snapshot().pos_bn.net_qty, Decimal::ZERO);
+    assert_eq!(exec.query_position(VenueId::Hyperliquid, "xyz:SOXL").await?, Decimal::ZERO);
+    assert_eq!(exec.query_position(VenueId::BinanceFutures, "SOXLUSDT").await?, Decimal::ZERO);
+    assert_eq!(engine.snapshot().completed_trades.len(), 1);
+
+    // Subsequent maintenance tick remains Halted with zero unhedged exposure
+    engine.on_maintenance_tick().await?;
+    assert_eq!(engine.state(), StrategyState::Halted);
+    assert_eq!(engine.snapshot().pos_hl.net_qty, Decimal::ZERO);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_bn_taker_blackout_window_blocks_entry_but_allows_exit() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_blackout_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.blackout_windows_utc = vec!["08:59-09:05".into()];
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let day0_ns = (1_700_000_000u64 / 86_400 * 86_400) * 1_000_000_000;
+    let ts_utc = |day_off: u64, h: u64, m: u64, s: u64| -> u64 {
+        day0_ns + (day_off * 86_400 + h * 3600 + m * 60 + s) * 1_000_000_000
+    };
+
+    // 1. Inside blackout (09:00 UTC) -> entry-eligible quotes must NOT place an entry order
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), ts_utc(0, 9, 0, 0)).await?;
+    assert!(engine.active_hl_order().is_none());
+    assert_eq!(engine.state(), StrategyState::Idle);
+
+    // 2. Outside blackout (Day 1 08:58 UTC) -> Entry Buy rests normally
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), ts_utc(1, 8, 58, 0)).await?;
+    let ord = engine.active_hl_order().expect("Entry Buy should rest before blackout").clone();
+    assert!(ord.is_entry);
+    assert_eq!(ord.side, OrderSide::Buy);
+
+    // 3. Crosses into blackout (Day 1 08:59:10 UTC) -> resting entry is canceled immediately
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), ts_utc(1, 8, 59, 10)).await?;
+    assert!(matches!(
+        engine.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+    engine
+        .process_event(EngineEvent::HlOrderUpdate(HlOrderUpdate {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            side: OrderSide::Buy,
+            limit_px: ord.price,
+            orig_qty: dec!(0.3),
+            remaining_qty: dec!(0.3),
+            status: "canceled".into(),
+            status_time_ms: 1002,
+        }))
+        .await?;
+    assert!(engine.active_hl_order().is_none());
+
+    // 4. After blackout (Day 1 09:06 UTC) -> open an entry position, then verify exit IS allowed during blackout (Day 2 09:00 UTC)
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), ts_utc(1, 9, 6, 0)).await?;
+    let ord2 = engine.active_hl_order().expect("Entry Buy should rest after blackout").clone();
+    exec.apply_hl_order_fill_state("xyz:SOXL", ord2.oid, OrderSide::Buy, dec!(0.3), true);
+    engine
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord2.oid,
+            tid: 7002,
+            side: OrderSide::Buy,
+            price: ord2.price,
+            qty: dec!(0.3),
+            fee: dec!(0.00029),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1003,
+        }))
+        .await?;
+    assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(0.3));
+    assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(-0.3));
+
+    push_quotes(&mut engine, &exec, dec!(33.740), dec!(33.760), dec!(33.760), dec!(33.780), ts_utc(2, 9, 0, 0)).await?;
+    let exit_ord = engine
+        .active_hl_order()
+        .expect("Reduce-only Exit Sell MUST still be allowed inside blackout window");
     assert_eq!(exit_ord.side, OrderSide::Sell);
     assert!(exit_ord.reduce_only);
     assert_eq!(engine.state(), StrategyState::QuotingExit);

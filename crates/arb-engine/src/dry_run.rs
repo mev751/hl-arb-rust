@@ -19,6 +19,7 @@ struct DryRunState {
     next_order_id: i64,
     next_hl_oid: u64,
     hl_forced_zero_fills: usize,
+    bn_forced_market_error: Option<(i64, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +52,16 @@ impl DryRunExecutor {
     /// Force the next `count` HL IOC submissions to return `ExecutionError::ZeroFill` (for retry tests).
     pub fn force_hl_zero_fills(&self, count: usize) {
         self.state.write().hl_forced_zero_fills = count;
+    }
+
+    /// Force Binance market order submissions to return a specific API error (e.g. -2019 Margin is insufficient).
+    pub fn force_bn_market_api_error(&self, code: i64, msg: impl Into<String>) {
+        self.state.write().bn_forced_market_error = Some((code, msg.into()));
+    }
+
+    /// Clear any forced Binance market order error.
+    pub fn clear_bn_market_error(&self) {
+        self.state.write().bn_forced_market_error = None;
     }
 
     /// Snapshot of currently open simulated Binance post-only orders.
@@ -310,6 +321,15 @@ impl ExecutionClient for DryRunExecutor {
         _reduce_only: bool,
         client_order_id: &str,
     ) -> Result<FillEvent, ExecutionError> {
+        {
+            let st = self.state.read();
+            if let Some((code, ref msg)) = st.bn_forced_market_error {
+                return Err(ExecutionError::ApiError {
+                    code,
+                    msg: msg.clone(),
+                });
+            }
+        }
         let quote = {
             let state = self.state.read();
             state

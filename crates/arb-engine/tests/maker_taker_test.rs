@@ -62,6 +62,7 @@ fn base_config() -> StrategyConfig {
         reverse_exit_spread_bps: dec!(18.0),
         adaptive_reverse_entry_delta_bps: dec!(14.0),
         adaptive_reverse_exit_delta_bps: dec!(1.0),
+        blackout_windows_utc: vec![],
     }
 }
 

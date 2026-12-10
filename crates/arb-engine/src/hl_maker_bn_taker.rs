@@ -26,6 +26,13 @@ struct MomentumWindow {
     up_impulse_bps: Decimal,
 }
 
+fn is_non_retryable_bn_hedge_error(err: &ExecutionError) -> bool {
+    match err {
+        ExecutionError::ApiError { code, .. } => matches!(code, -2019 | -2018 | -2027 | -4164),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveHlOrder {
     pub oid: u64,
@@ -123,6 +130,7 @@ pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized + 'static> {
     // Round PnL accounting & hold timer
     round: RoundAccumulator,
     first_open_wall_ms: Option<u64>,
+    in_blackout: bool,
 }
 
 impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
@@ -160,6 +168,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             last_hist_event_ms: 0,
             round: RoundAccumulator::default(),
             first_open_wall_ms: None,
+            in_blackout: false,
         }
     }
 
@@ -326,13 +335,28 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         Ok(())
     }
 
+    fn check_blackout_transition(&mut self, wall_ms: u64) -> bool {
+        let now_blackout = self.config.is_in_blackout_utc_ms(wall_ms);
+        if now_blackout && !self.in_blackout {
+            info!("Entered UTC blackout window; pulling entry quotes and pausing new entries");
+        } else if !now_blackout && self.in_blackout {
+            info!("Exited UTC blackout window; resuming normal entry quoting");
+        }
+        self.in_blackout = now_blackout;
+        now_blackout
+    }
+
     /// Periodic maintenance tick (watchdog for stuck canceling orders, stale quotes, max hold, residual delta).
     pub async fn on_maintenance_tick(&mut self) -> Result<(), anyhow::Error> {
         self.drain_cancel_results();
         self.check_cancel_watchdog().await;
-        if !self.feeds_are_fresh(unix_now_ms()) && self.active_hl_order.is_some() {
+        let now_ms = unix_now_ms();
+        let in_blackout = self.check_blackout_transition(now_ms);
+        if !self.feeds_are_fresh(now_ms) && self.active_hl_order.is_some() {
             warn!("Quotes became stale; canceling active Hyperliquid Maker order");
             self.spawn_cancel_active_hl_order("stale_quotes").await;
+        } else if in_blackout && self.active_hl_order.as_ref().map(|o| o.is_entry).unwrap_or(false) {
+            self.spawn_cancel_active_hl_order("blackout_window").await;
         }
         self.check_max_hold_emergency().await?;
         if self.active_hl_order.is_none() {
@@ -391,6 +415,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         };
 
         let mom = self.update_basis_and_momentum(event_ms, &hl, &bn);
+        let in_blackout = self.check_blackout_transition(event_ms);
 
         if self.risk.is_halted() || self.snapshot.state == StrategyState::Unwind {
             self.spawn_cancel_active_hl_order("risk_halted_or_unwind").await;
@@ -410,6 +435,12 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             if matches!(active.phase, OrderPhase::Canceling { .. }) {
                 return Ok(());
             }
+        }
+
+        if in_blackout && self.active_hl_order.as_ref().map(|o| o.is_entry).unwrap_or(false) {
+            self.spawn_cancel_active_hl_order("blackout_window").await;
+            self.refresh_state();
+            return Ok(());
         }
 
         // Extreme 1.2s rolling-window price impulse guard on Binance mid protects our resting HL Maker order
@@ -436,7 +467,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             }
         }
 
-        let desired = self.compute_desired_quote(&hl, &bn, mom);
+        let desired = self.compute_desired_quote(&hl, &bn, mom, in_blackout);
         self.reconcile_hl_order(desired, wall_ms).await?;
         self.refresh_state();
         Ok(())
@@ -539,6 +570,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         hl: &L1Quote,
         bn: &L1Quote,
         mom: MomentumWindow,
+        in_blackout: bool,
     ) -> Option<DesiredQuote> {
         let tick = self.config.hl_tick_size;
         let max_dist = Decimal::from(self.config.max_quote_dist_ticks) * tick;
@@ -604,8 +636,11 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         }
 
         // =========================================================================
-        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat positions only)
+        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat positions only, outside blackout)
         // =========================================================================
+        if in_blackout {
+            return None;
+        }
         let is_flat = pos_bn.is_zero() && pos_hl.is_zero();
         if !is_flat {
             return None;
@@ -1226,6 +1261,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             let pre_bn_pos = self.snapshot.pos_bn.net_qty;
             let mut attempt = 0u32;
             let mut hedged = false;
+            let mut non_retryable_reason: Option<String> = None;
 
             while attempt < max_attempts {
                 attempt += 1;
@@ -1256,6 +1292,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                         break;
                     }
                     Err(e) => {
+                        let non_retryable = is_non_retryable_bn_hedge_error(&e);
                         let is_transport = matches!(
                             e,
                             ExecutionError::Network(_) | ExecutionError::Timeout(_)
@@ -1264,8 +1301,17 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                             attempt = attempt,
                             error = %e,
                             transport = is_transport,
+                            non_retryable = non_retryable,
                             "BN Market hedge error; checking live BN position before retry"
                         );
+                        if non_retryable {
+                            error!(
+                                error = %e,
+                                "Non-retryable Binance hedge error; aborting retries for emergency HL unwind"
+                            );
+                            non_retryable_reason = Some(e.to_string());
+                            break;
+                        }
                         if let Ok(live_bn) = self
                             .executor
                             .query_position(VenueId::BinanceFutures, &self.config.symbol_bn)
@@ -1304,19 +1350,125 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             }
 
             if !hedged {
-                error!(
-                    side = ?bn_side,
-                    qty = %hedge_qty,
-                    "Failed BN Market hedge after {} attempts; recording risk failure",
-                    max_attempts
-                );
-                self.risk.record_failure(format!(
-                    "BN Market hedge failed after {} attempts",
-                    max_attempts
-                ));
+                if let Some(reason) = non_retryable_reason {
+                    self.risk.trip_circuit_breaker(format!(
+                        "Non-retryable BN hedge failure: {}",
+                        reason
+                    ));
+                } else {
+                    error!(
+                        side = ?bn_side,
+                        qty = %hedge_qty,
+                        "Failed BN Market hedge after {} attempts; recording risk failure",
+                        max_attempts
+                    );
+                    self.risk.record_failure(format!(
+                        "BN Market hedge failed after {} attempts",
+                        max_attempts
+                    ));
+                }
+                self.emergency_flatten_unhedged_hl("bn_hedge_failed").await?;
                 break;
             }
         }
+        Ok(())
+    }
+
+    async fn emergency_flatten_unhedged_hl(&mut self, reason: &str) -> Result<(), anyhow::Error> {
+        self.cancel_active_hl_order_blocking(reason).await;
+        let _ = self
+            .executor
+            .cancel_hl_all_open_orders(&self.config.symbol_hl)
+            .await;
+        self.active_hl_order = None;
+
+        let pos_hl = self.snapshot.pos_hl.net_qty;
+        let delta = pos_hl + self.snapshot.pos_bn.net_qty;
+        let same_sign = (delta > Decimal::ZERO && pos_hl > Decimal::ZERO)
+            || (delta < Decimal::ZERO && pos_hl < Decimal::ZERO);
+        if !same_sign {
+            self.refresh_state();
+            return Ok(());
+        }
+
+        let unwind_qty = quantize_qty(delta.abs().min(pos_hl.abs()), self.config.hl_step_size);
+        if unwind_qty <= Decimal::ZERO {
+            self.refresh_state();
+            return Ok(());
+        }
+
+        let close_side = if delta > Decimal::ZERO {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let is_buy = close_side == OrderSide::Buy;
+        let slippages = if !self.config.hl_retry_slippages_bps.is_empty() {
+            self.config.hl_retry_slippages_bps.clone()
+        } else {
+            vec![dec!(200.0), dec!(300.0), dec!(500.0)]
+        };
+
+        for slip in slippages {
+            let lim = self
+                .hl_quote
+                .as_ref()
+                .map(|q| {
+                    let ref_px = if is_buy { q.ask_price } else { q.bid_price };
+                    compute_hl_ioc_limit_price(ref_px, slip, self.config.hl_tick_size, is_buy)
+                })
+                .unwrap_or(Decimal::ZERO);
+            let cl_id = format!("hl_emg_{}", unix_now_ns());
+
+            match self
+                .executor
+                .submit_hl_ioc_with_opts(
+                    &self.config.symbol_hl,
+                    close_side,
+                    unwind_qty,
+                    lim,
+                    true,
+                    &cl_id,
+                )
+                .await
+            {
+                Ok(fill) => {
+                    warn!(
+                        reason = reason,
+                        side = ?close_side,
+                        qty = %fill.qty,
+                        price = %fill.price,
+                        "Emergency HL IOC unwind filled after BN hedge failure"
+                    );
+                    {
+                        let mut wal = self.wal.lock();
+                        wal.log_fill(&fill)?;
+                    }
+                    self.round.exit_hl_notional += fill.qty * fill.price;
+                    self.round.exit_hl_qty += fill.qty;
+                    self.round.total_fees += fill.fee;
+                    self.snapshot.pos_hl.apply_fill(&fill);
+                    self.maybe_finalize_round()?;
+                    self.refresh_state();
+                    {
+                        let wal = self.wal.lock();
+                        wal.save_state(&self.snapshot)?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    error!(
+                        error = %e,
+                        slippage_bps = %slip,
+                        side = ?close_side,
+                        qty = %unwind_qty,
+                        "Emergency HL IOC unwind attempt failed"
+                    );
+                }
+            }
+        }
+
+        self.refresh_state();
         Ok(())
     }
 

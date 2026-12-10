@@ -66,6 +66,8 @@ pub struct StrategySettings {
     pub adaptive_reverse_entry_delta_bps: Decimal,
     #[serde(default = "default_adaptive_reverse_exit_delta_bps")]
     pub adaptive_reverse_exit_delta_bps: Decimal,
+    #[serde(default)]
+    pub blackout_windows_utc: Vec<String>,
 }
 
 fn default_execution_mode() -> String {
@@ -159,6 +161,7 @@ impl StrategySettings {
             reverse_exit_spread_bps: self.reverse_exit_spread_bps,
             adaptive_reverse_entry_delta_bps: self.adaptive_reverse_entry_delta_bps,
             adaptive_reverse_exit_delta_bps: self.adaptive_reverse_exit_delta_bps,
+            blackout_windows_utc: self.blackout_windows_utc.clone(),
         }
     }
 }

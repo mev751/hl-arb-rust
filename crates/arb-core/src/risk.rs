@@ -167,6 +167,13 @@ impl RiskManager {
         }
     }
 
+    /// Immediately trip circuit breaker for non-retryable or critical failures.
+    pub fn trip_circuit_breaker(&self, reason: String) {
+        let mut state = self.state.write();
+        state.circuit_broken = true;
+        state.circuit_break_reason = Some(reason);
+    }
+
     /// Operator manual reset of circuit breaker.
     pub fn reset_circuit_breaker(&self) {
         let mut state = self.state.write();
