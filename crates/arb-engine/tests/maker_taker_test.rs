@@ -65,6 +65,8 @@ fn base_config() -> StrategyConfig {
         blackout_windows_utc: vec![],
         bn_tick_size: None,
         jump_cooldown_ms: 0,
+        reprice_threshold_ticks: 1,
+        min_exit_profit_bps: Decimal::ZERO,
     }
 }
 
@@ -1058,6 +1060,285 @@ async fn test_maker_taker_bounded_hl_retries_and_emergency_bn_unwind() -> anyhow
     assert_eq!(exec.query_position(VenueId::Hyperliquid, "xyz:SKHY").await?, Decimal::ZERO);
     assert_eq!(engine.snapshot().completed_trades.len(), 1);
     assert_eq!(engine.state(), StrategyState::Idle);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_profit_floor_exit_blocks_loss_making_ema_exit() -> anyhow::Result<()> {
+    // Test Mode 1 (Short BN, Long HL)
+    {
+        let temp_dir = std::env::temp_dir().join(format!("arb_mt_pfloor1_{}", uuid::Uuid::new_v4()));
+        let wal = WalManager::new(&temp_dir)?;
+        let exec = Arc::new(DryRunExecutor::new());
+        let mut cfg = base_config();
+        cfg.adaptive_baseline = true;
+        cfg.ema_tau_secs = 1800;
+        cfg.adaptive_entry_delta_bps = dec!(8.0);
+        cfg.adaptive_exit_delta_bps = dec!(0.0);
+        cfg.roundtrip_fees_bps = dec!(1.73);
+        cfg.min_exit_profit_bps = dec!(3.0);
+        cfg.max_quote_dist_ticks = 20;
+
+        let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+        engine.set_all_feeds_healthy(true);
+
+        let now = unix_now_ns();
+        // Seed EMA at ~10.0 bps: HL mid=100.00, BN mid=100.10
+        push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.09), dec!(100.11), now).await?;
+        // Spike BN to 100.19/100.21 (~18 bps) to place Entry Sell
+        push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.19), dec!(100.21), now + 500_000_000).await?;
+        let ord = engine.active_bn_order().expect("Entry Sell should rest").clone();
+
+        // Simulate adverse entry fill on BN at 100.10 (only ~9 bps above HL ask 100.01 -> actual_entry_basis ~8.999 bps)
+        exec.apply_bn_order_fill_state("SKHYUSDT", &ord.client_order_id, OrderSide::Sell, dec!(0.1), true);
+        engine
+            .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+                symbol: "SKHYUSDT".into(),
+                client_order_id: ord.client_order_id,
+                order_id: 901,
+                side: OrderSide::Sell,
+                exec_type: "TRADE".into(),
+                order_status: "FILLED".into(),
+                last_filled_qty: dec!(0.1),
+                cum_filled_qty: dec!(0.1),
+                last_filled_px: dec!(100.10),
+                avg_price: dec!(100.10),
+                commission: Decimal::ZERO,
+                commission_asset: "USDT".into(),
+                is_maker: true,
+                reduce_only: false,
+                trade_id: 9010,
+                event_time_ms: 1,
+            }))
+            .await?;
+
+        // DryRun HL IOC Buy fills at HL ask 100.01 -> actual_entry_basis = (100.10 - 100.01)/100.01 * 10000 = 8.9991 bps
+        // profit_cap_bps = 8.9991 - 1.73 - 3.0 = 4.2691 bps
+        // EMA is ~10 bps, so EMA exit would allow buying at ~100.09 (loss after fees).
+        // With profit floor, eff_exit_bps = min(10.0, 4.2691) -> target_buy = floor(99.99 * 1.00042691) = 100.03.
+        push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.09), dec!(100.11), now + 2_000_000_000).await?;
+        let exit_ord = engine.active_bn_order().expect("Exit Buy should respect profit cap");
+        assert!(
+            exit_ord.price <= dec!(100.04),
+            "Exit Buy price {} must be capped <= 100.04 to protect profit, not EMA ~100.09",
+            exit_ord.price
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    // Test Mode 2 (Long BN, Short HL) with tight max_quote_dist_ticks=3:
+    // Verify it refuses to quote exit at EMA when EMA drifts below profit floor,
+    // and quotes exit once BN rises to the profit floor.
+    {
+        let temp_dir = std::env::temp_dir().join(format!("arb_mt_pfloor2_{}", uuid::Uuid::new_v4()));
+        let wal = WalManager::new(&temp_dir)?;
+        let exec = Arc::new(DryRunExecutor::new());
+        let mut cfg = base_config();
+        cfg.adaptive_baseline = true;
+        cfg.ema_tau_secs = 10;
+        cfg.adaptive_reverse_entry_delta_bps = dec!(8.0);
+        cfg.adaptive_reverse_exit_delta_bps = dec!(0.0);
+        cfg.roundtrip_fees_bps = dec!(1.73);
+        cfg.min_exit_profit_bps = dec!(3.0);
+        cfg.max_quote_dist_ticks = 3;
+
+        let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+        engine.set_all_feeds_healthy(true);
+
+        let mut ts = unix_now_ns();
+        // Seed EMA at ~10.0 bps: HL mid=100.01 (100.00/100.02), BN mid=100.11 (100.10/100.12)
+        push_quotes(&mut engine, &exec, dec!(100.00), dec!(100.02), dec!(100.10), dec!(100.12), ts).await?;
+        // Dip BN to 100.02/100.04 (~2 bps) within <1s so EMA stays ~10.0 bps -> Reverse Entry Buy rests
+        ts += 500_000_000;
+        push_quotes(&mut engine, &exec, dec!(100.00), dec!(100.02), dec!(100.02), dec!(100.04), ts).await?;
+        let ord = engine.active_bn_order().expect("Reverse Entry Buy should rest").clone();
+
+        // Fill BN Buy at 100.05, HL IOC Sell fills at HL bid 100.00 ($10 notional >= $10 min)
+        // actual_entry_basis = (100.05 - 100.00)/100.00 * 10000 = 5.0 bps
+        // profit_floor_bps = 5.0 + 1.73 + 3.0 = 9.73 bps -> target_sell = ceil(100.02 * 1.000973) = 100.12
+        exec.apply_bn_order_fill_state("SKHYUSDT", &ord.client_order_id, OrderSide::Buy, dec!(0.1), true);
+        engine
+            .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+                symbol: "SKHYUSDT".into(),
+                client_order_id: ord.client_order_id,
+                order_id: 902,
+                side: OrderSide::Buy,
+                exec_type: "TRADE".into(),
+                order_status: "FILLED".into(),
+                last_filled_qty: dec!(0.1),
+                cum_filled_qty: dec!(0.1),
+                last_filled_px: dec!(100.05),
+                avg_price: dec!(100.05),
+                commission: Decimal::ZERO,
+                commission_asset: "USDT".into(),
+                is_maker: true,
+                reduce_only: false,
+                trade_id: 9020,
+                event_time_ms: 2,
+            }))
+            .await?;
+
+        assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(0.1));
+        assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(-0.1));
+
+        // Drift EMA down toward ~6 bps over 30s with BN @ 100.06/100.08:
+        // Without profit floor, EMA ~6 bps would quote sell ~100.09 (<= 100.08 + 0.03 = 100.11);
+        // WITH profit floor (~100.12), 100.12 > 100.08 + 0.03 -> must NOT quote!
+        for _ in 0..15 {
+            ts += 2_000_000_000;
+            push_quotes(&mut engine, &exec, dec!(100.00), dec!(100.02), dec!(100.06), dec!(100.08), ts).await?;
+        }
+        assert!(
+            engine.active_bn_order().is_none(),
+            "Must NOT quote loss-making EMA exit when profit floor requires higher sell price"
+        );
+
+        // Once BN rises to 100.09/100.11, target_sell=100.12 <= 100.11 + 0.03 -> Exit Sell quotes!
+        ts += 2_000_000_000;
+        push_quotes(&mut engine, &exec, dec!(100.00), dec!(100.02), dec!(100.09), dec!(100.11), ts).await?;
+        let exit_ord = engine.active_bn_order().expect("Exit Sell should quote at profit floor");
+        assert_eq!(exit_ord.side, OrderSide::Sell);
+        assert!(exit_ord.price >= dec!(100.12), "Exit Sell {} must be >= 100.12", exit_ord.price);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_asymmetric_reprice_deadband() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_deadband_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.adaptive_baseline = false;
+    cfg.entry_spread_bps = dec!(25.0);
+    cfg.max_quote_dist_ticks = 10;
+    cfg.reprice_threshold_ticks = 2;
+
+    let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // HL ask = 100.00 -> target_sell = 100.25. BN bid = 100.20, ask = 100.22 -> Sell rests @ 100.25
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.20), dec!(100.22), now).await?;
+    let ord = engine.active_bn_order().expect("Sell should rest").clone();
+    assert_eq!(ord.price, dec!(100.25));
+    assert!(matches!(ord.phase, OrderPhase::Resting));
+
+    // 1. Conservative 1-tick move: HL ask drops to 99.99 -> want.price = 100.24 (resting 100.25 is safer/higher than 100.24)
+    // With reprice_threshold_ticks = 2, a 1-tick conservative move must NOT cancel/reprice!
+    push_quotes(&mut engine, &exec, dec!(99.98), dec!(99.99), dec!(100.20), dec!(100.22), now + 100_000_000).await?;
+    let ord_after_1tick = engine.active_bn_order().expect("Order should still rest");
+    assert_eq!(ord_after_1tick.price, dec!(100.25));
+    assert!(
+        matches!(ord_after_1tick.phase, OrderPhase::Resting),
+        "1-tick conservative drift must NOT trigger cancel when deadband=2"
+    );
+
+    // 2. Conservative 2-tick move: HL ask drops to 99.98 -> want.price = 100.23 (diff = 2 ticks >= deadband) -> MUST cancel to reprice!
+    push_quotes(&mut engine, &exec, dec!(99.97), dec!(99.98), dec!(100.20), dec!(100.22), now + 200_000_000).await?;
+    assert!(
+        matches!(engine.active_bn_order().unwrap().phase, OrderPhase::Canceling { .. }),
+        "2-tick conservative drift must trigger cancel when deadband=2"
+    );
+
+    // Complete cancel via WS update and rest new order @ 100.23
+    let canceled_id = engine.active_bn_order().unwrap().client_order_id.clone();
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: canceled_id,
+            order_id: 701,
+            side: OrderSide::Sell,
+            exec_type: "CANCELED".into(),
+            order_status: "CANCELED".into(),
+            last_filled_qty: Decimal::ZERO,
+            cum_filled_qty: Decimal::ZERO,
+            last_filled_px: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: true,
+            reduce_only: false,
+            trade_id: 0,
+            event_time_ms: 1,
+        }))
+        .await?;
+    push_quotes(&mut engine, &exec, dec!(99.97), dec!(99.98), dec!(100.20), dec!(100.22), now + 300_000_000).await?;
+    let ord2 = engine.active_bn_order().expect("New Sell should rest @ 100.23");
+    assert_eq!(ord2.price, dec!(100.23));
+    assert!(matches!(ord2.phase, OrderPhase::Resting));
+
+    // 3. Exposed (adverse) 1-tick move: HL ask rises to 99.99 -> want.price = 100.24 (resting 100.23 is MORE exposed!)
+    // Must trigger immediate cancel even though |100.23 - 100.24| = 1 tick < deadband!
+    push_quotes(&mut engine, &exec, dec!(99.98), dec!(99.99), dec!(100.20), dec!(100.22), now + 400_000_000).await?;
+    assert!(
+        matches!(engine.active_bn_order().unwrap().phase, OrderPhase::Canceling { .. }),
+        "1-tick adverse/exposed move must trigger immediate cancel"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_adaptive_directional_selection_no_pingpong() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_dir_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.adaptive_baseline = true;
+    cfg.ema_tau_secs = 1800;
+    cfg.adaptive_entry_delta_bps = dec!(8.0);
+    cfg.adaptive_reverse_entry_delta_bps = dec!(8.0);
+    // Wide max_quote_dist_ticks so both Mode 1 and Mode 2 would theoretically be in range if not gated
+    cfg.max_quote_dist_ticks = 20;
+
+    let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // Seed EMA at ~10.0 bps: HL mid=100.00, BN mid=100.10 -> mid_basis == ema -> only Mode 1 (Sell) allowed
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.09), dec!(100.11), now).await?;
+    let ord1 = engine.active_bn_order().expect("Mode 1 Sell should be chosen when mid_basis >= ema");
+    assert_eq!(ord1.side, OrderSide::Sell);
+
+    // Move BN slightly below EMA (~9 bps < ~10 bps): only Mode 2 (Buy) allowed -> should cancel Sell for reprice to Buy
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.08), dec!(100.10), now + 500_000_000).await?;
+    assert!(
+        matches!(engine.active_bn_order().unwrap().phase, OrderPhase::Canceling { .. }),
+        "Crossing below EMA should cancel Mode 1 Sell to switch to Mode 2 Buy"
+    );
+    let cid = engine.active_bn_order().unwrap().client_order_id.clone();
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: cid,
+            order_id: 801,
+            side: OrderSide::Sell,
+            exec_type: "CANCELED".into(),
+            order_status: "CANCELED".into(),
+            last_filled_qty: Decimal::ZERO,
+            cum_filled_qty: Decimal::ZERO,
+            last_filled_px: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: true,
+            reduce_only: false,
+            trade_id: 0,
+            event_time_ms: 1,
+        }))
+        .await?;
+
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.08), dec!(100.10), now + 600_000_000).await?;
+    let ord2 = engine.active_bn_order().expect("Mode 2 Buy should be chosen when mid_basis < ema");
+    assert_eq!(ord2.side, OrderSide::Buy);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())

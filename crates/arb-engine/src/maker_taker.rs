@@ -515,6 +515,24 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         self.config.effective_mode2_thresholds(self.ema_basis_bps)
     }
 
+    fn actual_entry_basis_bps(&self) -> Option<Decimal> {
+        let entry_bn_px = if self.round.entry_bn_qty > Decimal::ZERO {
+            self.round.entry_bn_notional / self.round.entry_bn_qty
+        } else {
+            self.snapshot.pos_bn.entry_price
+        };
+        let entry_hl_px = if self.round.entry_hl_qty > Decimal::ZERO {
+            self.round.entry_hl_notional / self.round.entry_hl_qty
+        } else {
+            self.snapshot.pos_hl.entry_price
+        };
+        if entry_bn_px > Decimal::ZERO && entry_hl_px > Decimal::ZERO {
+            Some(((entry_bn_px - entry_hl_px) / entry_hl_px) * dec!(10_000))
+        } else {
+            None
+        }
+    }
+
     fn compute_chunk_qty(&self, ref_price: Decimal) -> Decimal {
         let raw_qty = match self.config.order_chunk_notional_usd {
             Some(notional) if notional > Decimal::ZERO && ref_price > Decimal::ZERO => {
@@ -549,7 +567,14 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
             && mom.down_impulse_bps >= -self.config.extreme_jump_bps
         {
-            let (_, eff_exit_bps) = self.effective_mode1_thresholds();
+            let (_, mut eff_exit_bps) = self.effective_mode1_thresholds();
+            if self.config.min_exit_profit_bps > Decimal::ZERO {
+                if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                    let profit_cap_bps =
+                        entry_bps - self.config.roundtrip_fees_bps - self.config.min_exit_profit_bps;
+                    eff_exit_bps = eff_exit_bps.min(profit_cap_bps);
+                }
+            }
             let target_buy = quantize_price(
                 hl.bid_price * (Decimal::ONE + eff_exit_bps / bps_denom),
                 tick,
@@ -576,7 +601,14 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
             && mom.up_impulse_bps <= self.config.extreme_jump_bps
         {
-            let (_, eff_rev_exit_bps) = self.effective_mode2_thresholds();
+            let (_, mut eff_rev_exit_bps) = self.effective_mode2_thresholds();
+            if self.config.min_exit_profit_bps > Decimal::ZERO {
+                if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                    let profit_floor_bps =
+                        entry_bps + self.config.roundtrip_fees_bps + self.config.min_exit_profit_bps;
+                    eff_rev_exit_bps = eff_rev_exit_bps.max(profit_floor_bps);
+                }
+            }
             let target_sell = quantize_price(
                 hl.ask_price * (Decimal::ONE + eff_rev_exit_bps / bps_denom),
                 tick,
@@ -609,8 +641,20 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             return None;
         }
 
+        let (allow_mode1, allow_mode2) = if self.config.adaptive_baseline {
+            match self.ema_basis_bps.and_then(|e| Decimal::try_from(e).ok()) {
+                Some(ema_dec) => (
+                    self.latest_mid_basis_bps >= ema_dec,
+                    self.latest_mid_basis_bps < ema_dec,
+                ),
+                None => (true, true),
+            }
+        } else {
+            (true, true)
+        };
+
         // 2A: Mode 1 Entry: Short BN (Sell GTX, reduce_only = false)
-        {
+        if allow_mode1 {
             let entry_qty = self.compute_chunk_qty(hl.ask_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
@@ -637,7 +681,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         }
 
         // 2B: Mode 2 Entry: Long BN (Buy GTX, reduce_only = false)
-        if self.config.enable_reverse_arb {
+        if allow_mode2 && self.config.enable_reverse_arb {
             let entry_qty = self.compute_chunk_qty(hl.bid_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
@@ -691,9 +735,10 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         } else {
             self.config.hl_slippage_bps.max(dec!(200.0))
         };
+        let cache_slip = initial_slip + dec!(25.0);
         let limit_price = compute_hl_ioc_limit_price(
             best_px,
-            initial_slip,
+            cache_slip,
             self.config.hl_tick_size,
             is_hl_buy,
         );
@@ -738,7 +783,16 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 }
             }
             (Some(active), Some(want)) => {
-                let price_changed = (active.price - want.price).abs() >= tick;
+                let min_ticks = self.config.reprice_threshold_ticks.max(1);
+                let deadband = Decimal::from(min_ticks) * tick;
+                // Reprice immediately (>= 1 tick) if existing resting order is MORE aggressive/exposed than want.price;
+                // only reprice when it is MORE conservative if drift >= deadband.
+                let exposed = match active.side {
+                    OrderSide::Sell => active.price + tick <= want.price,
+                    OrderSide::Buy => active.price >= want.price + tick,
+                };
+                let drifted_safe = (active.price - want.price).abs() >= deadband;
+                let price_changed = exposed || drifted_safe;
                 let side_changed = active.side != want.side || active.is_entry != want.is_entry;
                 if (side_changed || price_changed)
                     && now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms
@@ -839,8 +893,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 self.active_bn_order = Some(active);
             }
             Err(ExecutionError::OrderNotFound(msg)) => {
-                // Likely filled or already closed in race; reconcile via REST query!
+                // Likely filled or already closed in race; transition to Canceling and reconcile via REST query!
                 debug!(cl_id = %active.client_order_id, msg = %msg, "BN cancel returned OrderNotFound (-2011); querying final status");
+                active.phase = OrderPhase::Canceling { sent_at_ms: now_ms };
                 self.active_bn_order = Some(active);
                 self.reconcile_bn_order_via_rest().await;
             }

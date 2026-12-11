@@ -62,6 +62,10 @@ pub struct StrategyConfig {
     pub bn_tick_size: Option<Decimal>,
     #[serde(default)]
     pub jump_cooldown_ms: u64,
+    #[serde(default = "default_reprice_threshold_ticks")]
+    pub reprice_threshold_ticks: u32,
+    #[serde(default)]
+    pub min_exit_profit_bps: Decimal,
 }
 
 fn default_execution_mode() -> String {
@@ -124,6 +128,10 @@ fn default_stale_quote_ms() -> u64 {
     2000
 }
 
+fn default_reprice_threshold_ticks() -> u32 {
+    1
+}
+
 impl Default for StrategyConfig {
     fn default() -> Self {
         Self {
@@ -158,6 +166,8 @@ impl Default for StrategyConfig {
             blackout_windows_utc: Vec::new(),
             bn_tick_size: None,
             jump_cooldown_ms: 0,
+            reprice_threshold_ticks: default_reprice_threshold_ticks(),
+            min_exit_profit_bps: Decimal::ZERO,
         }
     }
 }

@@ -65,6 +65,8 @@ fn base_config() -> StrategyConfig {
         blackout_windows_utc: vec![],
         bn_tick_size: None,
         jump_cooldown_ms: 0,
+        reprice_threshold_ticks: 1,
+        min_exit_profit_bps: Decimal::ZERO,
     }
 }
 
