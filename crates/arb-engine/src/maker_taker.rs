@@ -1394,7 +1394,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         if let Some(active) = self.active_bn_order.take() {
             let _ = self
                 .executor
-                .cancel_bn_order(&self.config.symbol_bn, &active.client_order_id)
+                .cancel_order(
+                    VenueId::BinanceFutures,
+                    &self.config.symbol_bn,
+                    &active.client_order_id,
+                )
                 .await;
         }
         let _ = self
