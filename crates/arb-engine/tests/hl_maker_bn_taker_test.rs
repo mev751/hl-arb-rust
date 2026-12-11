@@ -63,6 +63,8 @@ fn base_config() -> StrategyConfig {
         adaptive_reverse_entry_delta_bps: dec!(18.0),
         adaptive_reverse_exit_delta_bps: dec!(0.0),
         blackout_windows_utc: vec![],
+        bn_tick_size: None,
+        jump_cooldown_ms: 0,
     }
 }
 

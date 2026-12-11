@@ -18,6 +18,25 @@ use tracing::{debug, error, info, warn};
 const CANCEL_WATCHDOG_MS: u64 = 2000;
 const SEEN_TRADES_CAP: usize = 10_000;
 
+#[derive(Debug, Clone, Copy, Default)]
+struct MomentumWindow {
+    down_impulse_bps: Decimal,
+    up_impulse_bps: Decimal,
+}
+
+fn is_non_retryable_hl_hedge_error(err: &ExecutionError) -> bool {
+    match err {
+        ExecutionError::Rejected(msg) | ExecutionError::ApiError { msg, .. } => {
+            let l = msg.to_lowercase();
+            l.contains("insufficient margin")
+                || l.contains("insufficient balance")
+                || l.contains("invalid price")
+                || l.contains("invalid size")
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderPhase {
     Resting,
@@ -117,6 +136,8 @@ pub struct MakerTakerEngine<E: ExecutionClient + ?Sized> {
     // Round PnL accounting & hold timer
     round: RoundAccumulator,
     first_open_wall_ms: Option<u64>,
+    in_blackout: bool,
+    jump_pause_until_ms: u64,
 }
 
 impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
@@ -149,6 +170,8 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             last_hist_event_ms: 0,
             round: RoundAccumulator::default(),
             first_open_wall_ms: None,
+            in_blackout: false,
+            jump_pause_until_ms: 0,
         }
     }
 
@@ -245,12 +268,33 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         Ok(())
     }
 
+    fn check_blackout_transition(&mut self, wall_ms: u64) -> bool {
+        let now_blackout = self.config.is_in_blackout_utc_ms(wall_ms);
+        if now_blackout && !self.in_blackout {
+            info!("Entered UTC blackout window; pulling BN entry quotes and pausing new entries");
+        } else if !now_blackout && self.in_blackout {
+            info!("Exited UTC blackout window; resuming normal BN entry quoting");
+        }
+        self.in_blackout = now_blackout;
+        now_blackout
+    }
+
     /// Periodic maintenance tick (e.g., watchdog for stuck canceling orders or max_hold_secs).
     pub async fn on_maintenance_tick(&mut self) -> Result<(), anyhow::Error> {
         self.check_cancel_watchdog().await;
-        if !self.feeds_are_fresh(unix_now_ms()) && self.active_bn_order.is_some() {
+        let now_ms = unix_now_ms();
+        let in_blackout = self.check_blackout_transition(now_ms);
+        if !self.feeds_are_fresh(now_ms) && self.active_bn_order.is_some() {
             warn!("Quotes became stale; canceling active Binance Maker order");
             self.cancel_active_bn_order("stale_quotes").await;
+        } else if in_blackout
+            && self
+                .active_bn_order
+                .as_ref()
+                .map(|o| o.is_entry)
+                .unwrap_or(false)
+        {
+            self.cancel_active_bn_order("blackout_window").await;
         }
         self.check_max_hold_emergency().await?;
         if self.active_bn_order.is_none() {
@@ -308,8 +352,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             _ => return Ok(()),
         };
 
-        // Update 2h rolling EMA basis & 1s momentum window
-        let mom_1s_bps = self.update_basis_and_momentum(event_ms, &hl, &bn);
+        // Update 2h rolling EMA basis & 1.2s momentum window
+        let mom = self.update_basis_and_momentum(event_ms, &hl, &bn);
+        let in_blackout = self.check_blackout_transition(event_ms);
 
         // If halted or feeds unhealthy/stale, pull resting order and stop quoting
         if self.risk.is_halted() || self.snapshot.state == StrategyState::Unwind {
@@ -333,16 +378,37 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
         }
 
-        // Extreme 1s price jump guard (bypasses reprice cooldown)
+        if in_blackout
+            && self
+                .active_bn_order
+                .as_ref()
+                .map(|o| o.is_entry)
+                .unwrap_or(false)
+        {
+            self.cancel_active_bn_order("blackout_window").await;
+            self.refresh_state();
+            return Ok(());
+        }
+
+        // Extreme 1.2s rolling-window price jump guard (bypasses reprice cooldown)
         if let Some(ref active) = self.active_bn_order {
-            let oppose_sell = active.side == OrderSide::Sell && mom_1s_bps > self.config.extreme_jump_bps;
-            let oppose_buy = active.side == OrderSide::Buy && mom_1s_bps < -self.config.extreme_jump_bps;
+            let oppose_sell =
+                active.side == OrderSide::Sell && mom.up_impulse_bps > self.config.extreme_jump_bps;
+            let oppose_buy =
+                active.side == OrderSide::Buy && mom.down_impulse_bps < -self.config.extreme_jump_bps;
             if oppose_sell || oppose_buy {
+                let trig_bps = if oppose_sell {
+                    mom.up_impulse_bps
+                } else {
+                    mom.down_impulse_bps
+                };
+                self.jump_pause_until_ms = wall_ms.saturating_add(self.config.jump_cooldown_ms);
                 warn!(
                     side = ?active.side,
-                    mom_1s_bps = %mom_1s_bps,
+                    mom_1s_bps = %trig_bps,
                     limit_bps = %self.config.extreme_jump_bps,
-                    "Extreme 1s price jump detected; pulling BN Maker order immediately"
+                    jump_cooldown_ms = self.config.jump_cooldown_ms,
+                    "Extreme 1.2s BN price impulse detected; pulling BN Maker order immediately"
                 );
                 self.cancel_active_bn_order("extreme_price_jump").await;
                 self.refresh_state();
@@ -350,7 +416,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
         }
 
-        let desired = self.compute_desired_quote(&hl, &bn, mom_1s_bps);
+        let desired = self.compute_desired_quote(&hl, &bn, mom, in_blackout, wall_ms);
         self.reconcile_bn_order(desired, wall_ms).await?;
         self.update_pre_signed_hl_ioc(&hl).await;
         self.refresh_state();
@@ -369,7 +435,12 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && now_wall_ms.saturating_sub(self.feeds.bn_last_quote_wall_ms) <= stale
     }
 
-    fn update_basis_and_momentum(&mut self, event_ms: u64, hl: &L1Quote, bn: &L1Quote) -> Decimal {
+    fn update_basis_and_momentum(
+        &mut self,
+        event_ms: u64,
+        hl: &L1Quote,
+        bn: &L1Quote,
+    ) -> MomentumWindow {
         if let (Some(hl_mid), Some(bn_mid)) = (hl.mid_price(), bn.mid_price()) {
             if let Some(mid_basis) = compute_mid_basis_bps(bn_mid, hl_mid) {
                 self.latest_mid_basis_bps = mid_basis;
@@ -392,7 +463,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 }
             }
 
-            if event_ms >= self.last_hist_event_ms + 100 || self.bn_mid_hist.is_empty() {
+            if event_ms >= self.last_hist_event_ms + 50 || self.bn_mid_hist.is_empty() {
                 self.bn_mid_hist.push_back((event_ms, bn_mid));
                 self.last_hist_event_ms = event_ms;
                 while self.bn_mid_hist.len() > 1 {
@@ -406,13 +477,34 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 }
             }
 
-            if let Some(&(_, old_mid)) = self.bn_mid_hist.front() {
-                if bn_mid > Decimal::ZERO {
-                    return ((bn_mid - old_mid) / bn_mid) * dec!(10_000);
+            if bn_mid > Decimal::ZERO && !self.bn_mid_hist.is_empty() {
+                let mut min_mid = bn_mid;
+                let mut max_mid = bn_mid;
+                for &(_, m) in &self.bn_mid_hist {
+                    if m < min_mid {
+                        min_mid = m;
+                    }
+                    if m > max_mid {
+                        max_mid = m;
+                    }
                 }
+                let down_impulse_bps = if max_mid > Decimal::ZERO {
+                    ((bn_mid - max_mid) / max_mid) * dec!(10_000)
+                } else {
+                    Decimal::ZERO
+                };
+                let up_impulse_bps = if min_mid > Decimal::ZERO {
+                    ((bn_mid - min_mid) / min_mid) * dec!(10_000)
+                } else {
+                    Decimal::ZERO
+                };
+                return MomentumWindow {
+                    down_impulse_bps,
+                    up_impulse_bps,
+                };
             }
         }
-        Decimal::ZERO
+        MomentumWindow::default()
     }
 
     fn effective_mode1_thresholds(&self) -> (Decimal, Decimal) {
@@ -437,9 +529,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         &self,
         hl: &L1Quote,
         bn: &L1Quote,
-        mom_1s_bps: Decimal,
+        mom: MomentumWindow,
+        in_blackout: bool,
+        wall_ms: u64,
     ) -> Option<DesiredQuote> {
-        let tick = self.config.hl_tick_size;
+        let tick = self.config.effective_bn_tick_size();
         let max_dist = Decimal::from(self.config.max_quote_dist_ticks) * tick;
         let bps_denom = dec!(10_000);
 
@@ -453,7 +547,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         // 1A: Exit Mode 1 (Short BN, Long HL): Buy BN Maker (reduce_only = true)
         if pos_bn < Decimal::ZERO
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
-            && mom_1s_bps >= -self.config.extreme_jump_bps
+            && mom.down_impulse_bps >= -self.config.extreme_jump_bps
         {
             let (_, eff_exit_bps) = self.effective_mode1_thresholds();
             let target_buy = quantize_price(
@@ -480,7 +574,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         // 1B: Exit Mode 2 (Long BN, Short HL): Sell BN Maker (reduce_only = true)
         if pos_bn > Decimal::ZERO
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
-            && mom_1s_bps <= self.config.extreme_jump_bps
+            && mom.up_impulse_bps <= self.config.extreme_jump_bps
         {
             let (_, eff_rev_exit_bps) = self.effective_mode2_thresholds();
             let target_sell = quantize_price(
@@ -505,11 +599,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         }
 
         // =========================================================================
-        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat positions only)
+        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat only, outside blackout & jump cooldown)
         // =========================================================================
-        // If we currently hold an open position in either venue or unhedged delta,
-        // we MUST NOT open new positions! We strictly exit until completely flat
-        // to prevent churning and ensure clean atomic round trips.
+        if in_blackout || wall_ms < self.jump_pause_until_ms {
+            return None;
+        }
         let is_flat = pos_bn.is_zero() && pos_hl.is_zero();
         if !is_flat {
             return None;
@@ -520,7 +614,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             let entry_qty = self.compute_chunk_qty(hl.ask_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
-                && mom_1s_bps <= self.config.extreme_jump_bps
+                && mom.up_impulse_bps <= self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
                 let (eff_entry_bps, _) = self.effective_mode1_thresholds();
@@ -547,7 +641,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             let entry_qty = self.compute_chunk_qty(hl.bid_price);
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
-                && mom_1s_bps >= -self.config.extreme_jump_bps
+                && mom.down_impulse_bps >= -self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
                 let (eff_rev_entry_bps, _) = self.effective_mode2_thresholds();
@@ -631,7 +725,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         desired: Option<DesiredQuote>,
         now_ms: u64,
     ) -> Result<(), anyhow::Error> {
-        let tick = self.config.hl_tick_size;
+        let tick = self.config.effective_bn_tick_size();
 
         match (&self.active_bn_order, &desired) {
             (Some(active), None) => {
@@ -645,7 +739,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
             (Some(active), Some(want)) => {
                 let price_changed = (active.price - want.price).abs() >= tick;
-                let side_changed = active.side != want.side;
+                let side_changed = active.side != want.side || active.is_entry != want.is_entry;
                 if (side_changed || price_changed)
                     && now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms
                 {
@@ -1001,6 +1095,8 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 Some(ArbDirection::LongSpread)
             };
             self.first_open_wall_ms = Some(unix_now_ms());
+            // Allow placing reduce_only exit quote immediately without waiting reprice_cooldown_ms
+            self.last_order_action_ms = 0;
         }
 
         let is_entry = match self.round.direction {
@@ -1086,9 +1182,12 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
 
             let pre_hl_pos = self.snapshot.pos_hl.net_qty;
+            let max_attempts = base_slippages.len().max(5);
             let mut attempt = 0;
+            let mut hedged = false;
+            let mut non_retryable_reason: Option<String> = None;
 
-            loop {
+            while attempt < max_attempts {
                 attempt += 1;
 
                 // Pick slippage according to attempt: widen gradually, max 200 bps
@@ -1129,6 +1228,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 {
                     Ok(hl_fill) => {
                         self.apply_hl_fill(hl_fill, is_buy)?;
+                        hedged = true;
                         break;
                     }
                     Err(ExecutionError::ZeroFill) => {
@@ -1182,6 +1282,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                                 };
                                 info!(qty = %expected_sign, "Verified HL fill landed on-chain after timeout");
                                 self.apply_hl_fill(synth, is_buy)?;
+                                hedged = true;
                                 break;
                             }
                         }
@@ -1207,11 +1308,17 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                             );
                             return Ok(());
                         }
+                        let non_retryable = is_non_retryable_hl_hedge_error(&e);
                         error!(
                             attempt = attempt,
+                            non_retryable = non_retryable,
                             error = %e,
                             "HL IOC hedge error; checking position and retrying"
                         );
+                        if non_retryable {
+                            non_retryable_reason = Some(err_str);
+                            break;
+                        }
                         if let Ok(live_hl) = self
                             .executor
                             .query_position(VenueId::Hyperliquid, &self.config.symbol_hl)
@@ -1240,6 +1347,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                                 };
                                 info!(qty = %expected_sign, "Verified HL fill landed on-chain after error");
                                 self.apply_hl_fill(synth, is_buy)?;
+                                hedged = true;
                                 break;
                             }
                         }
@@ -1256,7 +1364,116 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     }
                 }
             }
+
+            if !hedged {
+                if let Some(reason) = non_retryable_reason {
+                    self.risk.trip_circuit_breaker(format!(
+                        "Non-retryable HL hedge failure: {}",
+                        reason
+                    ));
+                } else {
+                    error!(
+                        side = ?side,
+                        qty = %hedge_qty,
+                        max_attempts = max_attempts,
+                        "HL IOC hedge failed after bounded attempts; tripping/recording risk and unwinding BN"
+                    );
+                    self.risk.record_failure(format!(
+                        "HL IOC hedge failed after {} attempts",
+                        max_attempts
+                    ));
+                }
+                self.emergency_flatten_unhedged_bn("hl_hedge_failed").await?;
+                break;
+            }
         }
+        Ok(())
+    }
+
+    async fn emergency_flatten_unhedged_bn(&mut self, reason: &str) -> Result<(), anyhow::Error> {
+        if let Some(active) = self.active_bn_order.take() {
+            let _ = self
+                .executor
+                .cancel_bn_order(&self.config.symbol_bn, &active.client_order_id)
+                .await;
+        }
+        let _ = self
+            .executor
+            .cancel_bn_all_open_orders(&self.config.symbol_bn)
+            .await;
+
+        let pos_bn = self.snapshot.pos_bn.net_qty;
+        let delta = self.snapshot.pos_hl.net_qty + pos_bn;
+        let same_sign = (delta > Decimal::ZERO && pos_bn > Decimal::ZERO)
+            || (delta < Decimal::ZERO && pos_bn < Decimal::ZERO);
+        if !same_sign {
+            self.refresh_state();
+            return Ok(());
+        }
+
+        let unwind_qty = quantize_qty(delta.abs().min(pos_bn.abs()), self.config.bn_step_size);
+        if unwind_qty <= Decimal::ZERO {
+            self.refresh_state();
+            return Ok(());
+        }
+
+        let close_side = if delta > Decimal::ZERO {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+
+        for attempt in 1..=3u32 {
+            let cl_id = format!("bn_emg_{}", unix_now_ns());
+            match self
+                .executor
+                .submit_bn_market_with_opts(
+                    &self.config.symbol_bn,
+                    close_side,
+                    unwind_qty,
+                    true,
+                    &cl_id,
+                )
+                .await
+            {
+                Ok(fill) => {
+                    warn!(
+                        reason = reason,
+                        side = ?close_side,
+                        qty = %fill.qty,
+                        price = %fill.price,
+                        "Emergency BN market unwind filled after HL hedge failure"
+                    );
+                    self.record_order_accounted_qty(&cl_id, fill.qty);
+                    {
+                        let mut wal = self.wal.lock();
+                        wal.log_fill(&fill)?;
+                    }
+                    self.round.exit_bn_notional += fill.qty * fill.price;
+                    self.round.exit_bn_qty += fill.qty;
+                    self.round.total_fees += fill.fee;
+                    self.snapshot.pos_bn.apply_fill(&fill);
+                    self.maybe_finalize_round()?;
+                    self.refresh_state();
+                    {
+                        let wal = self.wal.lock();
+                        wal.save_state(&self.snapshot)?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    error!(
+                        attempt = attempt,
+                        error = %e,
+                        side = ?close_side,
+                        qty = %unwind_qty,
+                        "Emergency BN market unwind attempt failed"
+                    );
+                }
+            }
+        }
+
+        self.refresh_state();
         Ok(())
     }
 

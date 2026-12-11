@@ -58,6 +58,10 @@ pub struct StrategyConfig {
     pub adaptive_reverse_exit_delta_bps: Decimal,
     #[serde(default)]
     pub blackout_windows_utc: Vec<String>,
+    #[serde(default)]
+    pub bn_tick_size: Option<Decimal>,
+    #[serde(default)]
+    pub jump_cooldown_ms: u64,
 }
 
 fn default_execution_mode() -> String {
@@ -152,6 +156,8 @@ impl Default for StrategyConfig {
             adaptive_reverse_entry_delta_bps: default_adaptive_reverse_entry_delta_bps(),
             adaptive_reverse_exit_delta_bps: default_adaptive_reverse_exit_delta_bps(),
             blackout_windows_utc: Vec::new(),
+            bn_tick_size: None,
+            jump_cooldown_ms: 0,
         }
     }
 }
@@ -173,6 +179,11 @@ fn parse_hhmm_window(spec: &str) -> Option<(u32, u32)> {
 }
 
 impl StrategyConfig {
+    /// Returns the effective Binance tick size, falling back to `hl_tick_size` if `bn_tick_size` is unset.
+    pub fn effective_bn_tick_size(&self) -> Decimal {
+        self.bn_tick_size.unwrap_or(self.hl_tick_size)
+    }
+
     /// Returns true if `wall_ms` (UTC unix timestamp in ms) falls inside any configured `[start, end)` UTC HH:MM-HH:MM blackout window.
     pub fn is_in_blackout_utc_ms(&self, wall_ms: u64) -> bool {
         if self.blackout_windows_utc.is_empty() {

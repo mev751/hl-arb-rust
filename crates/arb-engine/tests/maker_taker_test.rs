@@ -63,6 +63,8 @@ fn base_config() -> StrategyConfig {
         adaptive_reverse_entry_delta_bps: dec!(14.0),
         adaptive_reverse_exit_delta_bps: dec!(1.0),
         blackout_windows_utc: vec![],
+        bn_tick_size: None,
+        jump_cooldown_ms: 0,
     }
 }
 
@@ -901,6 +903,161 @@ async fn test_reverse_arb_max_hold_emergency() -> anyhow::Result<()> {
     assert_eq!(engine.snapshot().pos_hl.net_qty, Decimal::ZERO);
     assert_eq!(engine.state(), StrategyState::Idle);
     assert_eq!(engine.snapshot().completed_trades.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_maker_taker_blackout_and_jump_cooldown_block_entry_allow_exit() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_blackout_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.blackout_windows_utc = vec!["08:59-09:05".into()];
+    cfg.jump_cooldown_ms = 20_000;
+    cfg.extreme_jump_bps = dec!(12.0);
+    let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let day0_ns = (1_700_000_000u64 / 86_400 * 86_400) * 1_000_000_000;
+    let ts_utc = |day_off: u64, h: u64, m: u64, s: u64| -> u64 {
+        day0_ns + (day_off * 86_400 + h * 3600 + m * 60 + s) * 1_000_000_000
+    };
+
+    // 1. Inside blackout (09:00 UTC) -> entry-eligible quotes must NOT place a BN entry order
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.28), dec!(100.30), ts_utc(0, 9, 0, 0)).await?;
+    assert!(engine.active_bn_order().is_none());
+    assert_eq!(engine.state(), StrategyState::Idle);
+
+    // 2. Outside blackout (08:58 UTC) -> Entry Sell rests
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.28), dec!(100.30), ts_utc(1, 8, 58, 0)).await?;
+    let ord = engine.active_bn_order().expect("Entry Sell should rest before blackout").clone();
+    assert!(ord.is_entry);
+
+    // 3. Extreme upward jump (+20 bps in 200ms) -> pulls order and sets jump_pause_until_ms (+20s)
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.48), dec!(100.50), ts_utc(1, 8, 58, 0) + 200_000_000).await?;
+    assert!(matches!(
+        engine.active_bn_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: ord.client_order_id,
+            order_id: 401,
+            side: OrderSide::Sell,
+            exec_type: "CANCELED".into(),
+            order_status: "CANCELED".into(),
+            last_filled_qty: Decimal::ZERO,
+            cum_filled_qty: Decimal::ZERO,
+            last_filled_px: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: false,
+            reduce_only: false,
+            trade_id: 0,
+            event_time_ms: 1001,
+        }))
+        .await?;
+    assert!(engine.active_bn_order().is_none());
+
+    // After 2s impulse decays, jump_cooldown_ms (20s wall clock) STILL blocks re-entry!
+    push_quotes(&mut engine, &exec, dec!(100.19), dec!(100.20), dec!(100.48), dec!(100.50), ts_utc(1, 8, 58, 2)).await?;
+    assert!(engine.active_bn_order().is_none(), "jump_cooldown_ms must block new entry immediately after jump cancel");
+
+    // 4. Separate engine to verify blackout blocks entry while ALLOWING reduce-only exit
+    let temp_dir2 = std::env::temp_dir().join(format!("arb_mt_blackout_exit_{}", uuid::Uuid::new_v4()));
+    let wal2 = WalManager::new(&temp_dir2)?;
+    let exec2 = Arc::new(DryRunExecutor::new());
+    let mut cfg2 = base_config();
+    cfg2.blackout_windows_utc = vec!["08:59-09:05".into()];
+    let mut eng2 = MakerTakerEngine::new(cfg2, base_risk(), wal2, exec2.clone());
+    eng2.set_all_feeds_healthy(true);
+
+    push_quotes(&mut eng2, &exec2, dec!(99.99), dec!(100.00), dec!(100.28), dec!(100.30), ts_utc(1, 9, 6, 0)).await?;
+    let ord2 = eng2.active_bn_order().expect("Entry Sell should rest after blackout").clone();
+    exec2.apply_bn_order_fill_state("SKHYUSDT", &ord2.client_order_id, OrderSide::Sell, dec!(0.1), true);
+    eng2.process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+        symbol: "SKHYUSDT".into(),
+        client_order_id: ord2.client_order_id,
+        order_id: 402,
+        side: OrderSide::Sell,
+        exec_type: "TRADE".into(),
+        order_status: "FILLED".into(),
+        last_filled_qty: dec!(0.1),
+        cum_filled_qty: dec!(0.1),
+        last_filled_px: ord2.price,
+        avg_price: ord2.price,
+        commission: Decimal::ZERO,
+        commission_asset: "USDT".into(),
+        is_maker: true,
+        reduce_only: false,
+        trade_id: 4020,
+        event_time_ms: 1002,
+    }))
+    .await?;
+    assert_eq!(eng2.snapshot().pos_bn.net_qty, dec!(-0.1));
+    assert_eq!(eng2.snapshot().pos_hl.net_qty, dec!(0.1));
+
+    // Inside blackout window (09:00 UTC), reduce-only Exit Buy MUST still rest
+    push_quotes(&mut eng2, &exec2, dec!(100.00), dec!(100.01), dec!(100.14), dec!(100.16), ts_utc(2, 9, 0, 0)).await?;
+    let exit_ord = eng2
+        .active_bn_order()
+        .expect("Reduce-only Exit Buy MUST be allowed during blackout");
+    assert_eq!(exit_ord.side, OrderSide::Buy);
+    assert!(exit_ord.reduce_only);
+    assert_eq!(eng2.state(), StrategyState::QuotingExit);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _ = std::fs::remove_dir_all(&temp_dir2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_maker_taker_bounded_hl_retries_and_emergency_bn_unwind() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_emgunwind_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut engine = MakerTakerEngine::new(base_config(), base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.28), dec!(100.30), now).await?;
+    let ord = engine.active_bn_order().expect("Entry Sell should rest").clone();
+
+    // Force all 5 bounded HL IOC retries to ZeroFill
+    exec.force_hl_zero_fills(10);
+    exec.apply_bn_order_fill_state("SKHYUSDT", &ord.client_order_id, OrderSide::Sell, dec!(0.1), true);
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: ord.client_order_id,
+            order_id: 501,
+            side: OrderSide::Sell,
+            exec_type: "TRADE".into(),
+            order_status: "FILLED".into(),
+            last_filled_qty: dec!(0.1),
+            cum_filled_qty: dec!(0.1),
+            last_filled_px: ord.price,
+            avg_price: ord.price,
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: true,
+            reduce_only: false,
+            trade_id: 5010,
+            event_time_ms: 2001,
+        }))
+        .await?;
+
+    // Must terminate retries, flatten BN via reduce-only market buy, and finalize round cleanly
+    assert_eq!(engine.snapshot().pos_bn.net_qty, Decimal::ZERO);
+    assert_eq!(engine.snapshot().pos_hl.net_qty, Decimal::ZERO);
+    assert_eq!(exec.query_position(VenueId::BinanceFutures, "SKHYUSDT").await?, Decimal::ZERO);
+    assert_eq!(exec.query_position(VenueId::Hyperliquid, "xyz:SKHY").await?, Decimal::ZERO);
+    assert_eq!(engine.snapshot().completed_trades.len(), 1);
+    assert_eq!(engine.state(), StrategyState::Idle);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
