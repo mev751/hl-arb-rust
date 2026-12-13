@@ -1,3 +1,4 @@
+use crate::bn_ws::{sign_bn_ws_params, BnWsTradeClient};
 use crate::executor::{BnOrderAck, ExecutionClient, ExecutionError, HlOrderAck};
 use crate::hl_ws::HlWsTradeClient;
 use arb_core::{clocks::unix_now_ns, FillEvent, OrderSide, VenueId};
@@ -9,24 +10,53 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use sha2::Sha256;
 use sha3::{Digest, Keccak256};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveExecutorConfig {
     pub bn_api_key: String,
     pub bn_api_secret: String,
     pub bn_rest_url: String,
     pub bn_ws_url: String,
+    pub bn_ws_api_url: String,
     pub hl_wallet: String,
     pub hl_private_key: String,
     pub hl_rest_url: String,
     pub hl_ws_url: String,
     pub hl_is_mainnet: bool,
     pub hl_dex: String,
+}
+
+fn mask_secret_key(k: &str) -> String {
+    let trimmed = k.trim();
+    if trimmed.len() <= 8 {
+        "[REDACTED]".to_string()
+    } else {
+        format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+    }
+}
+
+impl std::fmt::Debug for LiveExecutorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveExecutorConfig")
+            .field("bn_api_key", &mask_secret_key(&self.bn_api_key))
+            .field("bn_api_secret", &"[REDACTED]")
+            .field("bn_rest_url", &self.bn_rest_url)
+            .field("bn_ws_url", &self.bn_ws_url)
+            .field("bn_ws_api_url", &self.bn_ws_api_url)
+            .field("hl_wallet", &self.hl_wallet)
+            .field("hl_private_key", &"[REDACTED]")
+            .field("hl_rest_url", &self.hl_rest_url)
+            .field("hl_ws_url", &self.hl_ws_url)
+            .field("hl_is_mainnet", &self.hl_is_mainnet)
+            .field("hl_dex", &self.hl_dex)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +78,9 @@ pub struct LiveExecutor {
     hl_asset_info: parking_lot::RwLock<Option<(u64, u32)>>,
     hl_master_wallet: parking_lot::RwLock<Option<String>>,
     hl_trade_ws: parking_lot::RwLock<Option<HlWsTradeClient>>,
+    bn_trade_ws: parking_lot::RwLock<Option<BnWsTradeClient>>,
+    bn_time_offset_ms: AtomicI64,
+    bn_symbol_precision: parking_lot::RwLock<HashMap<String, (Decimal, u32, Decimal, u32)>>,
     last_nonce: AtomicU64,
     cached_ioc: parking_lot::RwLock<Option<CachedHlIoc>>,
 }
@@ -81,6 +114,9 @@ impl LiveExecutor {
             hl_asset_info: parking_lot::RwLock::new(None),
             hl_master_wallet: parking_lot::RwLock::new(None),
             hl_trade_ws: parking_lot::RwLock::new(None),
+            bn_trade_ws: parking_lot::RwLock::new(None),
+            bn_time_offset_ms: AtomicI64::new(0),
+            bn_symbol_precision: parking_lot::RwLock::new(HashMap::new()),
             last_nonce: AtomicU64::new(now_ms),
             cached_ioc: parking_lot::RwLock::new(None),
         })
@@ -89,6 +125,158 @@ impl LiveExecutor {
     /// Attach a persistent Hyperliquid WebSocket `post` client for low-latency order execution.
     pub fn attach_hl_trade_ws(&self, ws: HlWsTradeClient) {
         *self.hl_trade_ws.write() = Some(ws);
+    }
+
+    /// Attach a persistent Binance Futures WebSocket API client for low-latency order entry.
+    pub fn attach_bn_trade_ws(&self, ws: BnWsTradeClient) {
+        *self.bn_trade_ws.write() = Some(ws);
+    }
+
+    pub fn is_bn_trade_ws_healthy(&self) -> bool {
+        self.bn_trade_ws
+            .read()
+            .as_ref()
+            .map(|ws| ws.is_healthy())
+            .unwrap_or(false)
+    }
+
+    /// Sync local clock offset against Binance Futures `/fapi/v1/time`.
+    pub async fn sync_bn_server_time(&self) -> Result<i64, ExecutionError> {
+        let url = format!("{}/fapi/v1/time", self.config.bn_rest_url);
+        let t0 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Binance /time error: {}", e)))?;
+        let t1 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Parse Binance /time failed: {}", e)))?;
+        let server_ms = json
+            .get("serverTime")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| ExecutionError::Other("Missing serverTime in /fapi/v1/time".into()))?;
+        let local_mid = (t0 + t1) / 2;
+        let offset = server_ms - local_mid;
+        self.bn_time_offset_ms.store(offset, Ordering::Relaxed);
+        info!(offset_ms = offset, rtt_ms = (t1 - t0), "Synced Binance Futures server clock");
+        Ok(offset)
+    }
+
+    /// Fetch and cache PRICE_FILTER tickSize and LOT_SIZE stepSize from `/fapi/v1/exchangeInfo`.
+    pub async fn resolve_bn_symbol_precision(&self, symbol: &str) -> Result<(u32, u32), ExecutionError> {
+        let clean = symbol.to_uppercase();
+        if let Some(&(_, price_dp, _, qty_dp)) = self.bn_symbol_precision.read().get(&clean) {
+            return Ok((price_dp, qty_dp));
+        }
+
+        let url = format!("{}/fapi/v1/exchangeInfo", self.config.bn_rest_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Binance exchangeInfo error: {}", e)))?;
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Parse exchangeInfo failed: {}", e)))?;
+
+        let symbols = json
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ExecutionError::Other("Missing symbols in exchangeInfo".into()))?;
+
+        for item in symbols {
+            let sym = item.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            if !sym.eq_ignore_ascii_case(&clean) {
+                continue;
+            }
+            let mut tick_size = Decimal::new(1, 2);
+            let mut step_size = Decimal::new(1, 2);
+            if let Some(filters) = item.get("filters").and_then(|f| f.as_array()) {
+                for f in filters {
+                    let ft = f.get("filterType").and_then(|v| v.as_str()).unwrap_or("");
+                    if ft == "PRICE_FILTER" {
+                        if let Some(ts) = f
+                            .get("tickSize")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                        {
+                            if ts > Decimal::ZERO {
+                                tick_size = ts.normalize();
+                            }
+                        }
+                    } else if ft == "LOT_SIZE" {
+                        if let Some(ss) = f
+                            .get("stepSize")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                        {
+                            if ss > Decimal::ZERO {
+                                step_size = ss.normalize();
+                            }
+                        }
+                    }
+                }
+            }
+            let price_dp = tick_size.scale();
+            let qty_dp = step_size.scale();
+            self.bn_symbol_precision
+                .write()
+                .insert(clean.clone(), (tick_size, price_dp, step_size, qty_dp));
+            info!(
+                symbol = %clean,
+                tick_size = %tick_size,
+                step_size = %step_size,
+                price_dp = price_dp,
+                qty_dp = qty_dp,
+                "Resolved Binance Futures symbol precision from exchangeInfo"
+            );
+            return Ok((price_dp, qty_dp));
+        }
+
+        Err(ExecutionError::Other(format!(
+            "Symbol {} not found in Binance exchangeInfo",
+            clean
+        )))
+    }
+
+    fn format_bn_price(&self, symbol: &str, price: Decimal) -> String {
+        let clean = symbol.to_uppercase();
+        if let Some(&(tick, price_dp, _, _)) = self.bn_symbol_precision.read().get(&clean) {
+            let snapped = if tick > Decimal::ZERO {
+                ((price / tick).round() * tick).round_dp(price_dp)
+            } else {
+                price.round_dp(price_dp)
+            };
+            format!("{:.*}", price_dp as usize, snapped)
+        } else {
+            format!("{:.2}", price.round_dp(2))
+        }
+    }
+
+    fn format_bn_qty(&self, symbol: &str, qty: Decimal) -> String {
+        let clean = symbol.to_uppercase();
+        if let Some(&(_, _, step, qty_dp)) = self.bn_symbol_precision.read().get(&clean) {
+            let snapped = if step > Decimal::ZERO {
+                ((qty / step).floor() * step).round_dp(qty_dp)
+            } else {
+                qty.round_dp(qty_dp)
+            };
+            format_hl_qty(snapped, qty_dp)
+        } else {
+            format_hl_qty(qty, 2)
+        }
     }
 
     pub fn is_hl_trade_ws_healthy(&self) -> bool {
@@ -433,10 +621,10 @@ impl LiveExecutor {
         }
 
         if hl_bid.is_zero() || hl_ask.is_zero() {
-            hl_bid = bn_bid;
-            hl_ask = bn_ask;
-            hl_bid_qty = Decimal::from(100);
-            hl_ask_qty = Decimal::from(100);
+            return Err(ExecutionError::Other(format!(
+                "Hyperliquid l2Book empty or zero BBO for {}",
+                symbol_hl
+            )));
         }
 
         let q_hl = arb_core::L1Quote {
@@ -607,11 +795,13 @@ pub fn sign_phantom_agent(
 }
 
 impl LiveExecutor {
-    fn bn_timestamp_ms() -> u64 {
-        SystemTime::now()
+    fn bn_timestamp_ms(&self) -> u64 {
+        let local = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_millis() as u64
+            .as_millis() as i64;
+        let offset = self.bn_time_offset_ms.load(Ordering::Relaxed);
+        local.saturating_add(offset).max(0) as u64
     }
 
     fn bn_signed_url(&self, endpoint: &str, query_string: &str) -> Result<String, ExecutionError> {
@@ -1161,8 +1351,9 @@ impl ExecutionClient for LiveExecutor {
                     Err(ExecutionError::Timeout(err)) => {
                         warn!(
                             error = %err,
-                            "HL WS post timed out after 5000ms; falling back to REST /exchange"
+                            "HL WS post timed out after 5000ms; skipping REST replay to avoid duplicate IOC execution"
                         );
+                        return Err(ExecutionError::Timeout(err));
                     }
                     Err(other) => {
                         // Propagate ZeroFill / Rejected without blind duplicate submission
@@ -1217,14 +1408,75 @@ impl ExecutionClient for LiveExecutor {
         reduce_only: bool,
         client_order_id: &str,
     ) -> Result<BnOrderAck, ExecutionError> {
-        let timestamp = Self::bn_timestamp_ms();
+        let timestamp = self.bn_timestamp_ms();
         let side_str = match side {
             OrderSide::Buy => "BUY",
             OrderSide::Sell => "SELL",
         };
         let clean_symbol = symbol.to_uppercase();
-        let px_str = format!("{:.2}", price.round_dp(2));
-        let qty_str = format_hl_qty(qty, 2);
+        let px_str = self.format_bn_price(&clean_symbol, price);
+        let qty_str = self.format_bn_qty(&clean_symbol, qty);
+
+        debug!(
+            symbol = %clean_symbol,
+            side = side_str,
+            qty = %qty_str,
+            price = %px_str,
+            reduce_only = reduce_only,
+            cloid = client_order_id,
+            "Posting GTX Post-Only order to Binance USD-M"
+        );
+
+        let bn_ws_opt = self.bn_trade_ws.read().clone();
+        if let Some(ws) = bn_ws_opt {
+            if ws.is_healthy() {
+                let mut params = BTreeMap::new();
+                params.insert("symbol".into(), serde_json::Value::String(clean_symbol.clone()));
+                params.insert("side".into(), serde_json::Value::String(side_str.to_string()));
+                params.insert("type".into(), serde_json::Value::String("LIMIT".to_string()));
+                params.insert("timeInForce".into(), serde_json::Value::String("GTX".to_string()));
+                params.insert("quantity".into(), serde_json::Value::String(qty_str.clone()));
+                params.insert("price".into(), serde_json::Value::String(px_str.clone()));
+                params.insert(
+                    "newClientOrderId".into(),
+                    serde_json::Value::String(client_order_id.to_string()),
+                );
+                params.insert("recvWindow".into(), serde_json::Value::from(5000u64));
+                if reduce_only {
+                    params.insert("reduceOnly".into(), serde_json::Value::String("true".to_string()));
+                }
+                sign_bn_ws_params(
+                    &self.config.bn_api_key,
+                    &self.config.bn_api_secret,
+                    &mut params,
+                    timestamp,
+                )?;
+
+                match ws.request("order.place", params, 5000).await {
+                    Ok(result) => {
+                        let ack = Self::parse_bn_order_ack(&result);
+                        if (ack.status == "EXPIRED" || ack.status == "REJECTED")
+                            && ack.executed_qty.is_zero()
+                        {
+                            return Err(ExecutionError::PostOnlyRejected(format!(
+                                "Binance WS GTX immediately expired/rejected ({}): {}",
+                                ack.status, result
+                            )));
+                        }
+                        return Ok(ack);
+                    }
+                    Err(ExecutionError::Network(err)) => {
+                        warn!(
+                            error = %err,
+                            "Binance WS API order.place failed before delivery; falling back to REST"
+                        );
+                    }
+                    Err(other) => {
+                        return Err(other);
+                    }
+                }
+            }
+        }
 
         let query_string = if reduce_only {
             format!(
@@ -1239,16 +1491,6 @@ impl ExecutionClient for LiveExecutor {
         };
 
         let url = self.bn_signed_url("/fapi/v1/order", &query_string)?;
-
-        debug!(
-            symbol = %clean_symbol,
-            side = side_str,
-            qty = %qty_str,
-            price = %px_str,
-            reduce_only = reduce_only,
-            cloid = client_order_id,
-            "Posting GTX Post-Only order to Binance USD-M"
-        );
 
         let resp = self
             .http
@@ -1283,6 +1525,99 @@ impl ExecutionClient for LiveExecutor {
         Ok(ack)
     }
 
+    async fn modify_bn_post_only(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        qty: Decimal,
+        price: Decimal,
+        orig_client_order_id: &str,
+    ) -> Result<BnOrderAck, ExecutionError> {
+        let timestamp = self.bn_timestamp_ms();
+        let side_str = match side {
+            OrderSide::Buy => "BUY",
+            OrderSide::Sell => "SELL",
+        };
+        let clean_symbol = symbol.to_uppercase();
+        let px_str = self.format_bn_price(&clean_symbol, price);
+        let qty_str = self.format_bn_qty(&clean_symbol, qty);
+
+        debug!(
+            symbol = %clean_symbol,
+            side = side_str,
+            qty = %qty_str,
+            price = %px_str,
+            cloid = orig_client_order_id,
+            "Modifying Binance USD-M order in place"
+        );
+
+        let bn_ws_opt = self.bn_trade_ws.read().clone();
+        if let Some(ws) = bn_ws_opt {
+            if ws.is_healthy() {
+                let mut params = BTreeMap::new();
+                params.insert("symbol".into(), serde_json::Value::String(clean_symbol.clone()));
+                params.insert("side".into(), serde_json::Value::String(side_str.to_string()));
+                params.insert("quantity".into(), serde_json::Value::String(qty_str.clone()));
+                params.insert("price".into(), serde_json::Value::String(px_str.clone()));
+                params.insert(
+                    "origClientOrderId".into(),
+                    serde_json::Value::String(orig_client_order_id.to_string()),
+                );
+                params.insert("recvWindow".into(), serde_json::Value::from(5000u64));
+                sign_bn_ws_params(
+                    &self.config.bn_api_key,
+                    &self.config.bn_api_secret,
+                    &mut params,
+                    timestamp,
+                )?;
+
+                match ws.request("order.modify", params, 5000).await {
+                    Ok(result) => {
+                        return Ok(Self::parse_bn_order_ack(&result));
+                    }
+                    Err(ExecutionError::Network(err)) => {
+                        warn!(
+                            error = %err,
+                            "Binance WS API order.modify failed before delivery; falling back to REST PUT"
+                        );
+                    }
+                    Err(other) => {
+                        return Err(other);
+                    }
+                }
+            }
+        }
+
+        let query_string = format!(
+            "origClientOrderId={}&price={}&quantity={}&recvWindow=5000&side={}&symbol={}&timestamp={}",
+            orig_client_order_id, px_str, qty_str, side_str, clean_symbol, timestamp
+        );
+        let url = self.bn_signed_url("/fapi/v1/order", &query_string)?;
+
+        let resp = self
+            .http
+            .put(&url)
+            .header("X-MBX-APIKEY", &self.config.bn_api_key)
+            .send()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Binance REST PUT modify error: {}", e)))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ExecutionError::Network(format!("Read Binance modify body failed: {}", e)))?;
+
+        if !status.is_success() {
+            return Err(Self::parse_bn_error(status, &body));
+        }
+
+        let resp_json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            ExecutionError::Other(format!("Parse Binance modify json failed: {}, body: {}", e, body))
+        })?;
+        Ok(Self::parse_bn_order_ack(&resp_json))
+    }
+
     async fn submit_bn_market_with_opts(
         &self,
         symbol: &str,
@@ -1291,14 +1626,14 @@ impl ExecutionClient for LiveExecutor {
         reduce_only: bool,
         client_order_id: &str,
     ) -> Result<FillEvent, ExecutionError> {
-        let timestamp = Self::bn_timestamp_ms();
+        let timestamp = self.bn_timestamp_ms();
         let side_str = match side {
             OrderSide::Buy => "BUY",
             OrderSide::Sell => "SELL",
         };
 
         let clean_symbol = symbol.to_uppercase();
-        let qty_str = format_hl_qty(qty, 2);
+        let qty_str = self.format_bn_qty(&clean_symbol, qty);
 
         // Build query string in sorted deterministic order
         let query_string = if reduce_only {
@@ -1429,10 +1764,42 @@ impl ExecutionClient for LiveExecutor {
     ) -> Result<(), ExecutionError> {
         match venue {
             VenueId::BinanceFutures => {
-                let timestamp = Self::bn_timestamp_ms();
+                let timestamp = self.bn_timestamp_ms();
+                let clean_symbol = symbol.to_uppercase();
+
+                let bn_ws_opt = self.bn_trade_ws.read().clone();
+                if let Some(ws) = bn_ws_opt {
+                    if ws.is_healthy() {
+                        let mut params = BTreeMap::new();
+                        params.insert("symbol".into(), serde_json::Value::String(clean_symbol.clone()));
+                        params.insert(
+                            "origClientOrderId".into(),
+                            serde_json::Value::String(client_order_id.to_string()),
+                        );
+                        params.insert("recvWindow".into(), serde_json::Value::from(5000u64));
+                        sign_bn_ws_params(
+                            &self.config.bn_api_key,
+                            &self.config.bn_api_secret,
+                            &mut params,
+                            timestamp,
+                        )?;
+
+                        match ws.request("order.cancel", params, 5000).await {
+                            Ok(_) => return Ok(()),
+                            Err(ExecutionError::Network(err)) => {
+                                warn!(
+                                    error = %err,
+                                    "Binance WS API order.cancel failed before delivery; falling back to REST DELETE"
+                                );
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+
                 let query_string = format!(
                     "origClientOrderId={}&recvWindow=5000&symbol={}&timestamp={}",
-                    client_order_id, symbol.to_uppercase(), timestamp
+                    client_order_id, clean_symbol, timestamp
                 );
                 let url = self.bn_signed_url("/fapi/v1/order", &query_string)?;
 
@@ -1456,7 +1823,7 @@ impl ExecutionClient for LiveExecutor {
     }
 
     async fn cancel_bn_all_open_orders(&self, symbol: &str) -> Result<(), ExecutionError> {
-        let timestamp = Self::bn_timestamp_ms();
+        let timestamp = self.bn_timestamp_ms();
         let query_string = format!(
             "recvWindow=5000&symbol={}&timestamp={}",
             symbol.to_uppercase(),
@@ -1485,7 +1852,7 @@ impl ExecutionClient for LiveExecutor {
         symbol: &str,
         client_order_id: &str,
     ) -> Result<BnOrderAck, ExecutionError> {
-        let timestamp = Self::bn_timestamp_ms();
+        let timestamp = self.bn_timestamp_ms();
         let query_string = format!(
             "origClientOrderId={}&recvWindow=5000&symbol={}&timestamp={}",
             client_order_id,
@@ -1521,7 +1888,7 @@ impl ExecutionClient for LiveExecutor {
     async fn query_position(&self, venue: VenueId, symbol: &str) -> Result<Decimal, ExecutionError> {
         match venue {
             VenueId::BinanceFutures => {
-                let timestamp = Self::bn_timestamp_ms();
+                let timestamp = self.bn_timestamp_ms();
                 let query_string = format!(
                     "recvWindow=5000&symbol={}&timestamp={}",
                     symbol.to_uppercase(), timestamp
@@ -1944,6 +2311,7 @@ mod tests {
             bn_api_secret: "dummy".into(),
             bn_rest_url: "http://dummy".into(),
             bn_ws_url: "ws://dummy".into(),
+            bn_ws_api_url: "ws://dummy".into(),
             hl_private_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             hl_wallet: "0x54ca605d37b1ef9ff7b131239a54e78fa2b24dc9".into(),
             hl_rest_url: "http://dummy".into(),
@@ -2043,6 +2411,7 @@ mod tests {
             bn_api_secret: "dummy".into(),
             bn_rest_url: "http://dummy".into(),
             bn_ws_url: "ws://dummy".into(),
+            bn_ws_api_url: "ws://dummy".into(),
             hl_private_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             hl_wallet: "0x54ca605d37b1ef9ff7b131239a54e78fa2b24dc9".into(),
             hl_rest_url: "http://dummy".into(),
@@ -2068,6 +2437,7 @@ mod tests {
             bn_api_secret: "dummy".into(),
             bn_rest_url: "http://dummy".into(),
             bn_ws_url: "ws://dummy".into(),
+            bn_ws_api_url: "ws://dummy".into(),
             hl_private_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             hl_wallet: "0x54ca605d37b1ef9ff7b131239a54e78fa2b24dc9".into(),
             hl_rest_url: "http://dummy".into(),
@@ -2082,5 +2452,35 @@ mod tests {
             assert!(cur > prev, "Expected strictly monotonic nonce: prev={} cur={}", prev, cur);
             prev = cur;
         }
+    }
+
+    #[tokio::test]
+    async fn test_arc_executor_forwards_prepare_hl_ioc_cache_and_redacts_debug() {
+        let config = LiveExecutorConfig {
+            bn_api_key: "my_super_secret_bn_key_12345".into(),
+            bn_api_secret: "super_secret_bn_hmac_999".into(),
+            bn_rest_url: "http://dummy".into(),
+            bn_ws_url: "ws://dummy".into(),
+            bn_ws_api_url: "ws://dummy".into(),
+            hl_private_key: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            hl_wallet: "0x54ca605d37b1ef9ff7b131239a54e78fa2b24dc9".into(),
+            hl_rest_url: "http://dummy".into(),
+            hl_ws_url: "ws://dummy".into(),
+            hl_is_mainnet: true,
+            hl_dex: "xyz".into(),
+        };
+        let dbg = format!("{:?}", config);
+        assert!(!dbg.contains("super_secret_bn_hmac_999"));
+        assert!(!dbg.contains("0123456789abcdef"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let live = std::sync::Arc::new(LiveExecutor::new(config).unwrap());
+        *live.hl_asset_info.write() = Some((110002, 3));
+        let exec: std::sync::Arc<dyn ExecutionClient> = live.clone();
+        exec.prepare_hl_ioc_cache("xyz:NVDA", OrderSide::Buy, dec!(0.15), dec!(125.00), false)
+            .await;
+        let cached = live.cached_ioc.read().clone().expect("Arc<dyn ExecutionClient> must forward prepare_hl_ioc_cache");
+        assert_eq!(cached.qty, dec!(0.15));
+        assert_eq!(cached.limit_price, dec!(125.00));
     }
 }

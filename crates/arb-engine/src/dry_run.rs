@@ -20,6 +20,7 @@ struct DryRunState {
     next_hl_oid: u64,
     hl_forced_zero_fills: usize,
     bn_forced_market_error: Option<(i64, String)>,
+    bn_forced_modify_error: Option<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -62,6 +63,11 @@ impl DryRunExecutor {
     /// Clear any forced Binance market order error.
     pub fn clear_bn_market_error(&self) {
         self.state.write().bn_forced_market_error = None;
+    }
+
+    /// Force the next `modify_bn_post_only` call to return a specific Binance API error code (e.g. -5027).
+    pub fn force_bn_modify_error_once(&self, code: i64) {
+        self.state.write().bn_forced_modify_error = Some(code);
     }
 
     /// Snapshot of currently open simulated Binance post-only orders.
@@ -311,6 +317,63 @@ impl ExecutionClient for DryRunExecutor {
             .open_bn_orders
             .insert(client_order_id.to_string(), ack.clone());
         Ok(ack)
+    }
+
+    async fn modify_bn_post_only(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        qty: Decimal,
+        price: Decimal,
+        orig_client_order_id: &str,
+    ) -> Result<BnOrderAck, ExecutionError> {
+        let mut state = self.state.write();
+        if let Some(code) = state.bn_forced_modify_error.take() {
+            return match code {
+                -5022 => Err(ExecutionError::PostOnlyRejected(
+                    "Simulated -5022 GTX modify cross".to_string(),
+                )),
+                -2011 | -2013 => Err(ExecutionError::OrderNotFound(format!(
+                    "Simulated {} order gone",
+                    code
+                ))),
+                _ => Err(ExecutionError::ApiError {
+                    code,
+                    msg: format!("Simulated Binance modify error {}", code),
+                }),
+            };
+        }
+
+        let Some(mut ord) = state.open_bn_orders.remove(orig_client_order_id) else {
+            return Err(ExecutionError::OrderNotFound(format!(
+                "Simulated order {} not open for modify",
+                orig_client_order_id
+            )));
+        };
+
+        let crosses = state
+            .quotes
+            .get(&(VenueId::BinanceFutures, symbol.to_string()))
+            .map(|q_bn| match side {
+                OrderSide::Sell => price <= q_bn.bid_price,
+                OrderSide::Buy => price >= q_bn.ask_price,
+            })
+            .unwrap_or(false);
+
+        if crosses {
+            ord.status = "EXPIRED".to_string();
+            state
+                .closed_bn_orders
+                .insert(orig_client_order_id.to_string(), ord.clone());
+            return Ok(ord);
+        }
+
+        ord.price = price;
+        ord.orig_qty = qty;
+        state
+            .open_bn_orders
+            .insert(orig_client_order_id.to_string(), ord.clone());
+        Ok(ord)
     }
 
     async fn submit_bn_market_with_opts(

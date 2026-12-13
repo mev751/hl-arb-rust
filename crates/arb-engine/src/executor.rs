@@ -103,6 +103,19 @@ pub trait ExecutionClient: Send + Sync {
         client_order_id: &str,
     ) -> Result<BnOrderAck, ExecutionError>;
 
+    async fn modify_bn_post_only(
+        &self,
+        _symbol: &str,
+        _side: OrderSide,
+        _qty: Decimal,
+        _price: Decimal,
+        _orig_client_order_id: &str,
+    ) -> Result<BnOrderAck, ExecutionError> {
+        Err(ExecutionError::Other(
+            "modify_bn_post_only not implemented".to_string(),
+        ))
+    }
+
     async fn submit_bn_market(
         &self,
         symbol: &str,
@@ -197,6 +210,19 @@ impl<T: ExecutionClient + ?Sized> ExecutionClient for std::sync::Arc<T> {
             .await
     }
 
+    async fn prepare_hl_ioc_cache(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        qty: Decimal,
+        limit_price: Decimal,
+        reduce_only: bool,
+    ) {
+        (**self)
+            .prepare_hl_ioc_cache(symbol, side, qty, limit_price, reduce_only)
+            .await
+    }
+
     async fn submit_bn_post_only(
         &self,
         symbol: &str,
@@ -208,6 +234,19 @@ impl<T: ExecutionClient + ?Sized> ExecutionClient for std::sync::Arc<T> {
     ) -> Result<BnOrderAck, ExecutionError> {
         (**self)
             .submit_bn_post_only(symbol, side, qty, price, reduce_only, client_order_id)
+            .await
+    }
+
+    async fn modify_bn_post_only(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        qty: Decimal,
+        price: Decimal,
+        orig_client_order_id: &str,
+    ) -> Result<BnOrderAck, ExecutionError> {
+        (**self)
+            .modify_bn_post_only(symbol, side, qty, price, orig_client_order_id)
             .await
     }
 

@@ -32,16 +32,36 @@ impl StartupReconciler {
         symbol_hl: &str,
         symbol_bn: &str,
     ) -> Result<ReconcileOutcome, anyhow::Error> {
+        Self::reconcile_detailed_with_tolerance(
+            executor,
+            snapshot,
+            symbol_hl,
+            symbol_bn,
+            Decimal::new(5, 2),
+        )
+        .await
+    }
+
+    /// Reconcile state using a custom residual tolerance (e.g. `hl_step_size.max(bn_step_size)`).
+    pub async fn reconcile_detailed_with_tolerance<E: ExecutionClient + ?Sized>(
+        executor: &E,
+        snapshot: Option<&EngineSnapshot>,
+        symbol_hl: &str,
+        symbol_bn: &str,
+        tolerance: Decimal,
+    ) -> Result<ReconcileOutcome, anyhow::Error> {
         let live_hl_pos = executor.query_position(VenueId::Hyperliquid, symbol_hl).await?;
         let live_bn_pos = executor.query_position(VenueId::BinanceFutures, symbol_bn).await?;
 
         info!(
             live_hl = %live_hl_pos,
             live_bn = %live_bn_pos,
+            tolerance = %tolerance,
             "Reconciling live positions against local WAL snapshot"
         );
 
-        let initial_state = Self::evaluate_positions(snapshot, live_hl_pos, live_bn_pos);
+        let initial_state =
+            Self::evaluate_positions_with_tolerance(snapshot, live_hl_pos, live_bn_pos, tolerance);
 
         Ok(ReconcileOutcome {
             initial_state,
@@ -55,6 +75,21 @@ impl StartupReconciler {
         snapshot: Option<&EngineSnapshot>,
         live_hl_pos: Decimal,
         live_bn_pos: Decimal,
+    ) -> StrategyState {
+        Self::evaluate_positions_with_tolerance(
+            snapshot,
+            live_hl_pos,
+            live_bn_pos,
+            Decimal::new(5, 2),
+        )
+    }
+
+    /// Pure state derivation supporting both Mode 1 (Long HL + Short BN) and Mode 2 (Short HL + Long BN).
+    pub fn evaluate_positions_with_tolerance(
+        snapshot: Option<&EngineSnapshot>,
+        live_hl_pos: Decimal,
+        live_bn_pos: Decimal,
+        tolerance: Decimal,
     ) -> StrategyState {
         if let Some(snap) = snapshot {
             info!(
@@ -94,13 +129,16 @@ impl StartupReconciler {
             return StrategyState::Idle;
         }
 
-        // Require HL long (>0), BN short (<0), and residual delta strictly < 0.05 tokens
+        // Support both balanced Mode 1 (Long HL, Short BN) and Mode 2 (Short HL, Long BN)
         let residual = (live_hl_pos + live_bn_pos).abs();
-        if live_hl_pos > Decimal::ZERO
-            && live_bn_pos < Decimal::ZERO
-            && residual < Decimal::new(5, 2)
-        {
-            info!("Venue holds balanced hedged position. State is OPEN.");
+        let opposite_sides = (live_hl_pos > Decimal::ZERO && live_bn_pos < Decimal::ZERO)
+            || (live_hl_pos < Decimal::ZERO && live_bn_pos > Decimal::ZERO);
+        if opposite_sides && residual <= tolerance {
+            info!(
+                live_hl = %live_hl_pos,
+                live_bn = %live_bn_pos,
+                "Venue holds balanced hedged position. State is OPEN."
+            );
             return StrategyState::Open;
         }
 
@@ -108,6 +146,7 @@ impl StartupReconciler {
             live_hl = %live_hl_pos,
             live_bn = %live_bn_pos,
             residual = %residual,
+            tolerance = %tolerance,
             "Unbalanced positions found on startup without active hedge session! State is UNWIND."
         );
         StrategyState::Unwind
@@ -127,10 +166,27 @@ mod tests {
             StrategyState::Idle
         );
 
-        // Matched Long HL + Short BN -> Open
+        // Matched Mode 1: Long HL + Short BN -> Open
         assert_eq!(
             StartupReconciler::evaluate_positions(None, dec!(0.3), dec!(-0.30)),
             StrategyState::Open
+        );
+
+        // Matched Mode 2: Short HL + Long BN -> Open
+        assert_eq!(
+            StartupReconciler::evaluate_positions(None, dec!(-0.3), dec!(0.30)),
+            StrategyState::Open
+        );
+
+        // Custom tolerance check (residual 0.02 > 0.01 -> Unwind)
+        assert_eq!(
+            StartupReconciler::evaluate_positions_with_tolerance(
+                None,
+                dec!(-0.30),
+                dec!(0.28),
+                dec!(0.01),
+            ),
+            StrategyState::Unwind
         );
 
         // Unbalanced (0.0 HL, -0.1 BN) -> MUST be Unwind, NEVER Open
@@ -145,7 +201,7 @@ mod tests {
             StrategyState::Unwind
         );
 
-        // Same-side or mismatched residual >= 0.05 -> Unwind
+        // Same-side or mismatched residual > 0.05 -> Unwind
         assert_eq!(
             StartupReconciler::evaluate_positions(None, dec!(0.2), dec!(-0.10)),
             StrategyState::Unwind

@@ -11,9 +11,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use arb_core::{EngineSnapshot, L1Quote, RiskManager, WalManager};
 use arb_engine::{
     spawn_bn_book_ticker_feed, spawn_bn_user_data_feed, spawn_hl_l2book_feed,
-    spawn_hl_user_data_feed, ArbitrageEngine, DryRunExecutor, EngineEvent, ExecutionClient,
-    FeedKind, HlMakerBnTakerEngine, HlWsTradeClient, LiveExecutor, LiveExecutorConfig,
-    MakerTakerEngine, StartupReconciler,
+    spawn_hl_user_data_feed, ArbitrageEngine, BnWsTradeClient, DryRunExecutor, EngineEvent,
+    ExecutionClient, FeedKind, HlMakerBnTakerEngine, HlWsTradeClient, LiveExecutor,
+    LiveExecutorConfig, MakerTakerEngine, StartupReconciler,
 };
 
 fn build_live_executor_config(config: &AppConfig) -> LiveExecutorConfig {
@@ -27,6 +27,7 @@ fn build_live_executor_config(config: &AppConfig) -> LiveExecutorConfig {
         bn_api_secret: config.venues.binance.api_secret.clone(),
         bn_rest_url: config.venues.binance.rest_url.clone(),
         bn_ws_url: config.venues.binance.ws_url.clone(),
+        bn_ws_api_url: config.venues.binance.ws_api_url.clone(),
         hl_wallet: config.venues.hyperliquid.wallet_address.clone(),
         hl_private_key: config.venues.hyperliquid.private_key.clone(),
         hl_rest_url: config.venues.hyperliquid.rest_url.clone(),
@@ -97,11 +98,13 @@ async fn run_engine(config: AppConfig) -> anyhow::Result<()> {
         };
 
     // Reconcile on startup against true live venue positions
-    let outcome = StartupReconciler::reconcile_detailed(
+    let reconcile_tol = config.strategy.hl_step_size.max(config.strategy.bn_step_size);
+    let outcome = StartupReconciler::reconcile_detailed_with_tolerance(
         executor.as_ref(),
         existing_snapshot.as_ref(),
         &config.strategy.symbol_hl,
         &config.strategy.symbol_bn,
+        reconcile_tol,
     )
     .await?;
 
@@ -250,9 +253,19 @@ async fn run_maker_taker_loop(
 
     let live_exec = live_exec_opt.expect("LiveExecutor must exist when dry_run=false");
 
-    // Pre-warm HL asset ID and master wallet, and cancel stale resting orders on Binance
+    // Pre-warm HL asset ID and master wallet, sync BN clock & exchangeInfo precision,
+    // and cancel stale resting orders on Binance
     live_exec.resolve_hl_asset_info(&config.strategy.symbol_hl).await?;
     live_exec.resolve_hl_master_wallet().await?;
+    if let Err(e) = live_exec.sync_bn_server_time().await {
+        tracing::warn!(error = %e, "Failed syncing Binance server clock offset; using local UTC");
+    }
+    if let Err(e) = live_exec
+        .resolve_bn_symbol_precision(&config.strategy.symbol_bn)
+        .await
+    {
+        tracing::warn!(error = %e, "Failed resolving Binance exchangeInfo precision; using 2dp fallback");
+    }
     if let Err(e) = executor.cancel_bn_all_open_orders(&config.strategy.symbol_bn).await {
         tracing::warn!(error = %e, "Failed initial cleanup of open Binance orders");
     }
@@ -261,12 +274,14 @@ async fn run_maker_taker_loop(
     let (quote_tx, mut quote_rx) = tokio::sync::mpsc::channel::<EngineEvent>(1024);
     let (hl_health_tx, mut hl_health_rx) = tokio::sync::mpsc::channel::<bool>(32);
 
-    // 1. Spawn persistent HL WebSocket trade client (`post` action + 20s ping/pong)
+    // 1. Spawn persistent HL WebSocket trade client & Binance Futures WS API client
     let hl_ws_trade = HlWsTradeClient::spawn(
         config.venues.hyperliquid.ws_url.clone(),
         Some(hl_health_tx),
     );
     live_exec.attach_hl_trade_ws(hl_ws_trade);
+    let bn_ws_trade = BnWsTradeClient::spawn(config.venues.binance.ws_api_url.clone());
+    live_exec.attach_bn_trade_ws(bn_ws_trade);
 
     let priority_tx_hl_health = priority_tx.clone();
     tokio::spawn(async move {
@@ -504,9 +519,18 @@ async fn run_hl_maker_bn_taker_loop(
 
     let live_exec = live_exec_opt.expect("LiveExecutor must exist when dry_run=false");
 
-    // Pre-warm HL asset ID and master wallet, and cancel stale resting orders on Hyperliquid for this symbol
+    // Pre-warm HL asset ID and master wallet, sync BN clock & precision, and cancel stale resting orders on Hyperliquid for this symbol
     live_exec.resolve_hl_asset_info(&config.strategy.symbol_hl).await?;
     let master_wallet = live_exec.resolve_hl_master_wallet().await?;
+    if let Err(e) = live_exec.sync_bn_server_time().await {
+        tracing::warn!(error = %e, "Failed syncing Binance server clock offset; using local UTC");
+    }
+    if let Err(e) = live_exec
+        .resolve_bn_symbol_precision(&config.strategy.symbol_bn)
+        .await
+    {
+        tracing::warn!(error = %e, "Failed resolving Binance exchangeInfo precision; using 2dp fallback");
+    }
     if let Err(e) = executor.cancel_hl_all_open_orders(&config.strategy.symbol_hl).await {
         tracing::warn!(error = %e, "Failed initial cleanup of open Hyperliquid orders");
     }
@@ -515,12 +539,14 @@ async fn run_hl_maker_bn_taker_loop(
     let (quote_tx, mut quote_rx) = tokio::sync::mpsc::channel::<EngineEvent>(1024);
     let (hl_health_tx, mut hl_health_rx) = tokio::sync::mpsc::channel::<bool>(32);
 
-    // 1. Spawn persistent HL WebSocket trade client (`post` action + 20s ping/pong)
+    // 1. Spawn persistent HL WebSocket trade client & Binance Futures WS API client
     let hl_ws_trade = HlWsTradeClient::spawn(
         config.venues.hyperliquid.ws_url.clone(),
         Some(hl_health_tx),
     );
     live_exec.attach_hl_trade_ws(hl_ws_trade);
+    let bn_ws_trade = BnWsTradeClient::spawn(config.venues.binance.ws_api_url.clone());
+    live_exec.attach_bn_trade_ws(bn_ws_trade);
 
     let priority_tx_hl_health = priority_tx.clone();
     tokio::spawn(async move {

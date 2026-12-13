@@ -211,21 +211,60 @@ pub struct VenueSettings {
     pub hyperliquid: HyperliquidVenueConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BinanceVenueConfig {
     pub api_key: String,
     pub api_secret: String,
     pub rest_url: String,
     pub ws_url: String,
+    #[serde(default = "default_bn_ws_api_url")]
+    pub ws_api_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_bn_ws_api_url() -> String {
+    "wss://ws-fapi.binance.com/ws-fapi/v1".to_string()
+}
+
+fn mask_key(k: &str) -> String {
+    let trimmed = k.trim();
+    if trimmed.len() <= 8 {
+        "[REDACTED]".to_string()
+    } else {
+        format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+    }
+}
+
+impl std::fmt::Debug for BinanceVenueConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinanceVenueConfig")
+            .field("api_key", &mask_key(&self.api_key))
+            .field("api_secret", &"[REDACTED]")
+            .field("rest_url", &self.rest_url)
+            .field("ws_url", &self.ws_url)
+            .field("ws_api_url", &self.ws_api_url)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HyperliquidVenueConfig {
     pub private_key: String,
     pub wallet_address: String,
     pub rest_url: String,
     pub ws_url: String,
     pub is_mainnet: bool,
+}
+
+impl std::fmt::Debug for HyperliquidVenueConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HyperliquidVenueConfig")
+            .field("private_key", &"[REDACTED]")
+            .field("wallet_address", &self.wallet_address)
+            .field("rest_url", &self.rest_url)
+            .field("ws_url", &self.ws_url)
+            .field("is_mainnet", &self.is_mainnet)
+            .finish()
+    }
 }
 
 impl AppConfig {

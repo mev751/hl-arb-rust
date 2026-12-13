@@ -1240,47 +1240,23 @@ async fn test_asymmetric_reprice_deadband() -> anyhow::Result<()> {
         "1-tick conservative drift must NOT trigger cancel when deadband=2"
     );
 
-    // 2. Conservative 2-tick move: HL ask drops to 99.98 -> want.price = 100.23 (diff = 2 ticks >= deadband) -> MUST cancel to reprice!
+    // 2. Conservative 2-tick move: HL ask drops to 99.98 -> want.price = 100.23 (diff = 2 ticks >= deadband) -> MUST modify in-place!
+    let orig_cl_id = ord.client_order_id.clone();
     push_quotes(&mut engine, &exec, dec!(99.97), dec!(99.98), dec!(100.20), dec!(100.22), now + 200_000_000).await?;
-    assert!(
-        matches!(engine.active_bn_order().unwrap().phase, OrderPhase::Canceling { .. }),
-        "2-tick conservative drift must trigger cancel when deadband=2"
-    );
-
-    // Complete cancel via WS update and rest new order @ 100.23
-    let canceled_id = engine.active_bn_order().unwrap().client_order_id.clone();
-    engine
-        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
-            symbol: "SKHYUSDT".into(),
-            client_order_id: canceled_id,
-            order_id: 701,
-            side: OrderSide::Sell,
-            exec_type: "CANCELED".into(),
-            order_status: "CANCELED".into(),
-            last_filled_qty: Decimal::ZERO,
-            cum_filled_qty: Decimal::ZERO,
-            last_filled_px: Decimal::ZERO,
-            avg_price: Decimal::ZERO,
-            commission: Decimal::ZERO,
-            commission_asset: "USDT".into(),
-            is_maker: true,
-            reduce_only: false,
-            trade_id: 0,
-            event_time_ms: 1,
-        }))
-        .await?;
-    push_quotes(&mut engine, &exec, dec!(99.97), dec!(99.98), dec!(100.20), dec!(100.22), now + 300_000_000).await?;
-    let ord2 = engine.active_bn_order().expect("New Sell should rest @ 100.23");
+    let ord2 = engine.active_bn_order().expect("Order should stay Resting after in-place modify");
+    assert_eq!(ord2.client_order_id, orig_cl_id);
     assert_eq!(ord2.price, dec!(100.23));
+    assert_eq!(ord2.modify_count, 1);
     assert!(matches!(ord2.phase, OrderPhase::Resting));
 
     // 3. Exposed (adverse) 1-tick move: HL ask rises to 99.99 -> want.price = 100.24 (resting 100.23 is MORE exposed!)
-    // Must trigger immediate cancel even though |100.23 - 100.24| = 1 tick < deadband!
+    // Must trigger immediate in-place modify even though |100.23 - 100.24| = 1 tick < deadband!
     push_quotes(&mut engine, &exec, dec!(99.98), dec!(99.99), dec!(100.20), dec!(100.22), now + 400_000_000).await?;
-    assert!(
-        matches!(engine.active_bn_order().unwrap().phase, OrderPhase::Canceling { .. }),
-        "1-tick adverse/exposed move must trigger immediate cancel"
-    );
+    let ord3 = engine.active_bn_order().expect("Order should stay Resting after adverse in-place modify");
+    assert_eq!(ord3.client_order_id, orig_cl_id);
+    assert_eq!(ord3.price, dec!(100.24));
+    assert_eq!(ord3.modify_count, 2);
+    assert!(matches!(ord3.phase, OrderPhase::Resting));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
@@ -1339,6 +1315,109 @@ async fn test_adaptive_directional_selection_no_pingpong() -> anyhow::Result<()>
     push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.01), dec!(100.08), dec!(100.10), now + 600_000_000).await?;
     let ord2 = engine.active_bn_order().expect("Mode 2 Buy should be chosen when mid_basis < ema");
     assert_eq!(ord2.side, OrderSide::Buy);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bn_in_place_modify_gtx_expired_and_noop_and_liquidation_halt() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_modedge_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.adaptive_baseline = false;
+    cfg.entry_spread_bps = dec!(25.0);
+    cfg.max_quote_dist_ticks = 10;
+    cfg.reprice_threshold_ticks = 1;
+
+    let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // 1. Place initial Sell @ 100.25
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.20), dec!(100.22), now).await?;
+    let ord1 = engine.active_bn_order().expect("Sell should rest @ 100.25").clone();
+
+    // 2. Simulate -5027 ("No need to modify"): order remains resting, no risk trip
+    exec.force_bn_modify_error_once(-5027);
+    push_quotes(&mut engine, &exec, dec!(99.98), dec!(99.99), dec!(100.20), dec!(100.22), now + 100_000_000).await?;
+    assert!(engine.active_bn_order().is_some());
+    assert_ne!(engine.state(), StrategyState::Halted);
+
+    // 3. Simulate AMENDMENT WS event -> must keep order resting cleanly
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: ord1.client_order_id.clone(),
+            order_id: 950,
+            side: OrderSide::Sell,
+            exec_type: "AMENDMENT".into(),
+            order_status: "NEW".into(),
+            last_filled_qty: Decimal::ZERO,
+            cum_filled_qty: Decimal::ZERO,
+            last_filled_px: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: true,
+            reduce_only: false,
+            trade_id: 0,
+            event_time_ms: 10,
+        }))
+        .await?;
+    assert!(engine.active_bn_order().is_some());
+
+    // 4. Simulate GTX modify that crosses BN bid in-flight (returns status="EXPIRED" from DryRunExecutor):
+    // Exchange BN book moves up to 100.25/100.27 before engine processes the HL tick (100.20/100.22 stale on engine),
+    // so engine modifies to 100.23 and DryRun returns status="EXPIRED".
+    exec.update_quote(make_quote(
+        VenueId::BinanceFutures,
+        "SKHYUSDT",
+        dec!(100.25),
+        dec!(10),
+        dec!(100.27),
+        dec!(10),
+        now + 190_000_000,
+    ));
+    let q_hl_drop = make_quote(
+        VenueId::Hyperliquid,
+        "xyz:SKHY",
+        dec!(99.97),
+        dec!(10),
+        dec!(99.98),
+        dec!(10),
+        now + 200_000_000,
+    );
+    exec.update_quote(q_hl_drop.clone());
+    engine.process_event(EngineEvent::Quote(q_hl_drop)).await?;
+    assert!(engine.active_bn_order().is_none(), "EXPIRED modify must clear resting order without risk trip");
+    assert_ne!(engine.state(), StrategyState::Halted);
+
+    // 5. Place a new order, then simulate Binance CALCULATED liquidation/ADL event -> must trip circuit breaker!
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.20), dec!(100.22), now + 300_000_000).await?;
+    assert!(engine.active_bn_order().is_some());
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: "autoclose-1700000000".into(),
+            order_id: 999,
+            side: OrderSide::Buy,
+            exec_type: "CALCULATED".into(),
+            order_status: "FILLED".into(),
+            last_filled_qty: dec!(0.1),
+            cum_filled_qty: dec!(0.1),
+            last_filled_px: dec!(100.20),
+            avg_price: dec!(100.20),
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: false,
+            reduce_only: true,
+            trade_id: 9999,
+            event_time_ms: 20,
+        }))
+        .await?;
+    assert_eq!(engine.state(), StrategyState::Halted);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())

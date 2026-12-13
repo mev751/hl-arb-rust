@@ -17,6 +17,7 @@ use tracing::{debug, error, info, warn};
 
 const CANCEL_WATCHDOG_MS: u64 = 2000;
 const SEEN_TRADES_CAP: usize = 10_000;
+const MAX_ORDER_MODIFIES: u32 = 9_000;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct MomentumWindow {
@@ -53,6 +54,7 @@ pub struct ActiveBnOrder {
     pub is_entry: bool,
     pub reduce_only: bool,
     pub phase: OrderPhase,
+    pub modify_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -793,17 +795,32 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 };
                 let drifted_safe = (active.price - want.price).abs() >= deadband;
                 let price_changed = exposed || drifted_safe;
-                let side_changed = active.side != want.side || active.is_entry != want.is_entry;
+                let side_changed = active.side != want.side
+                    || active.is_entry != want.is_entry
+                    || active.reduce_only != want.reduce_only;
                 if (side_changed || price_changed)
                     && now_ms.saturating_sub(self.last_order_action_ms) >= self.config.reprice_cooldown_ms
                 {
-                    debug!(
-                        cl_id = %active.client_order_id,
-                        old_px = %active.price,
-                        new_px = %want.price,
-                        "Repricing BN Maker order (cancel-first)"
-                    );
-                    self.cancel_active_bn_order("reprice").await;
+                    if side_changed || active.modify_count >= MAX_ORDER_MODIFIES {
+                        debug!(
+                            cl_id = %active.client_order_id,
+                            old_px = %active.price,
+                            new_px = %want.price,
+                            side_changed = side_changed,
+                            modify_count = active.modify_count,
+                            "Repricing BN Maker order (cancel-first)"
+                        );
+                        self.cancel_active_bn_order("reprice").await;
+                    } else {
+                        debug!(
+                            cl_id = %active.client_order_id,
+                            old_px = %active.price,
+                            new_px = %want.price,
+                            modify_count = active.modify_count,
+                            "Repricing BN Maker order in-place (order.modify)"
+                        );
+                        self.modify_active_bn_order(want, now_ms).await?;
+                    }
                 }
             }
             (None, Some(want)) => {
@@ -851,6 +868,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     is_entry: want.is_entry,
                     reduce_only: want.reduce_only,
                     phase: OrderPhase::Resting,
+                    modify_count: 0,
                 });
                 if let Some(ref hl) = self.hl_quote {
                     self.update_pre_signed_hl_ioc(hl).await;
@@ -864,6 +882,130 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 self.risk.record_failure(e.to_string());
             }
         }
+    }
+
+    async fn modify_active_bn_order(
+        &mut self,
+        want: &DesiredQuote,
+        now_ms: u64,
+    ) -> Result<(), anyhow::Error> {
+        let Some(active) = self.active_bn_order.clone() else {
+            return Ok(());
+        };
+        self.last_order_action_ms = now_ms;
+        let total_orig_qty = active.cum_filled_qty + want.qty;
+
+        match self
+            .executor
+            .modify_bn_post_only(
+                &self.config.symbol_bn,
+                active.side,
+                total_orig_qty,
+                want.price,
+                &active.client_order_id,
+            )
+            .await
+        {
+            Ok(ack) => {
+                let is_terminal = matches!(
+                    ack.status.as_str(),
+                    "CANCELED" | "EXPIRED" | "FILLED" | "REJECTED"
+                );
+                let key = Self::order_tracking_key(&active.client_order_id, ack.order_id);
+                let prev_accounted = self.order_accounted_qty(&key).max(active.cum_filled_qty);
+                if ack.executed_qty > prev_accounted {
+                    let missing = ack.executed_qty - prev_accounted;
+                    self.record_order_accounted_qty(&key, ack.executed_qty);
+                    let synthetic = FillEvent {
+                        fill_id: format!("bn_mod_{}_{}", ack.order_id, unix_now_ns()),
+                        client_order_id: active.client_order_id.clone(),
+                        venue: VenueId::BinanceFutures,
+                        symbol: self.config.symbol_bn.clone(),
+                        side: active.side,
+                        price: if ack.price > Decimal::ZERO {
+                            ack.price
+                        } else {
+                            want.price
+                        },
+                        qty: missing,
+                        fee: Decimal::ZERO,
+                        fee_asset: "USDT".to_string(),
+                        is_maker: true,
+                        timestamp_ns: unix_now_ns(),
+                    };
+                    self.record_bn_fill(synthetic)?;
+                    if let Some(ref mut cur) = self.active_bn_order {
+                        cur.cum_filled_qty = cur.cum_filled_qty.max(ack.executed_qty);
+                    }
+                }
+
+                if is_terminal {
+                    debug!(
+                        cl_id = %active.client_order_id,
+                        status = %ack.status,
+                        "BN order.modify ended order on venue; clearing resting state"
+                    );
+                    self.active_bn_order = None;
+                    self.hedge_delta_if_needed().await?;
+                    self.cleanup_entry_dust_if_needed().await?;
+                } else {
+                    if let Some(ref mut cur) = self.active_bn_order {
+                        cur.price = if ack.price > Decimal::ZERO {
+                            ack.price
+                        } else {
+                            want.price
+                        };
+                        cur.orig_qty = if ack.orig_qty > Decimal::ZERO {
+                            ack.orig_qty
+                        } else {
+                            total_orig_qty
+                        };
+                        cur.modify_count = cur.modify_count.saturating_add(1);
+                    }
+                    if let Some(ref hl) = self.hl_quote {
+                        self.update_pre_signed_hl_ioc(hl).await;
+                    }
+                }
+            }
+            Err(ExecutionError::ApiError { code: -5027, .. }) => {
+                debug!(
+                    cl_id = %active.client_order_id,
+                    price = %want.price,
+                    "BN order.modify no-op (-5027); keeping resting order"
+                );
+                if let Some(ref mut cur) = self.active_bn_order {
+                    cur.price = want.price;
+                }
+            }
+            Err(ExecutionError::PostOnlyRejected(msg)) => {
+                debug!(
+                    cl_id = %active.client_order_id,
+                    msg = %msg,
+                    "BN order.modify GTX rejected (-5022); parent canceled without risk penalty"
+                );
+                self.active_bn_order = None;
+            }
+            Err(ExecutionError::OrderNotFound(msg)) => {
+                debug!(
+                    cl_id = %active.client_order_id,
+                    msg = %msg,
+                    "BN order.modify returned OrderNotFound (-2011/-2013); querying final status"
+                );
+                if let Some(ref mut cur) = self.active_bn_order {
+                    cur.phase = OrderPhase::Canceling { sent_at_ms: now_ms };
+                }
+                self.reconcile_bn_order_via_rest().await;
+            }
+            Err(e) => {
+                warn!(
+                    cl_id = %active.client_order_id,
+                    error = %e,
+                    "BN order.modify failed; falling back to cancel-first"
+                );
+                self.cancel_active_bn_order("modify_fallback").await;
+            }
+        }
+        Ok(())
     }
 
     async fn cancel_active_bn_order(&mut self, reason: &str) {
@@ -1010,6 +1152,39 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
     }
 
     async fn on_bn_order_update(&mut self, upd: BnOrderUpdate) -> Result<(), anyhow::Error> {
+        if upd.exec_type == "CALCULATED"
+            || upd.client_order_id.starts_with("autoclose-")
+            || upd.client_order_id == "adl_autoclose"
+        {
+            error!(
+                exec_type = %upd.exec_type,
+                cl_id = %upd.client_order_id,
+                status = %upd.order_status,
+                "Binance USD-M liquidation or ADL detected; tripping circuit breaker!"
+            );
+            self.risk.trip_circuit_breaker(format!(
+                "Binance liquidation/ADL event: exec_type={} cl_id={}",
+                upd.exec_type, upd.client_order_id
+            ));
+            self.cancel_active_bn_order("bn_liquidation_adl").await;
+            self.refresh_state();
+            return Ok(());
+        }
+
+        if upd.exec_type == "AMENDMENT" {
+            debug!(
+                cl_id = %upd.client_order_id,
+                status = %upd.order_status,
+                "Received Binance WS AMENDMENT update"
+            );
+            if !matches!(
+                upd.order_status.as_str(),
+                "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED"
+            ) {
+                return Ok(());
+            }
+        }
+
         let key = Self::order_tracking_key(&upd.client_order_id, upd.order_id);
         let matches_active = self
             .active_bn_order

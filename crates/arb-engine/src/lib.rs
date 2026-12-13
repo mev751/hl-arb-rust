@@ -1,3 +1,4 @@
+pub mod bn_ws;
 pub mod dry_run;
 pub mod engine;
 pub mod executor;
@@ -9,6 +10,7 @@ pub mod orderbook;
 pub mod reconcile;
 pub mod ws_feeds;
 
+pub use bn_ws::BnWsTradeClient;
 pub use dry_run::DryRunExecutor;
 pub use engine::ArbitrageEngine;
 pub use executor::{BnOrderAck, ExecutionClient, ExecutionError, HlOrderAck};
