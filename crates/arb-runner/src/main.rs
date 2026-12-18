@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod web;
 
 use clap::Parser;
 use cli::{Cli, Commands};
@@ -13,7 +14,7 @@ use arb_engine::{
     spawn_bn_book_ticker_feed, spawn_bn_user_data_feed, spawn_hl_l2book_feed,
     spawn_hl_user_data_feed, ArbitrageEngine, BnWsTradeClient, DryRunExecutor, EngineEvent,
     ExecutionClient, FeedKind, HlMakerBnTakerEngine, HlWsTradeClient, LiveExecutor,
-    LiveExecutorConfig, MakerTakerEngine, StartupReconciler,
+    LiveExecutorConfig, MakerTakerEngine, StartupReconciler, TelemetryHub,
 };
 
 fn build_live_executor_config(config: &AppConfig) -> LiveExecutorConfig {
@@ -207,12 +208,36 @@ async fn run_maker_taker_loop(
     live_exec_opt: Option<Arc<LiveExecutor>>,
     outcome: arb_engine::ReconcileOutcome,
 ) -> anyhow::Result<()> {
+    let telemetry_hub = Arc::new(TelemetryHub::new(
+        &config.strategy.execution_mode,
+        &config.strategy.symbol_hl,
+        &config.strategy.symbol_bn,
+        config.engine.dry_run,
+    ));
+    telemetry_hub.hydrate_trades_from_wal_dir(std::path::Path::new(&config.engine.wal_dir));
+    telemetry_hub.push_event(
+        "INFO",
+        "SYSTEM",
+        "ENGINE",
+        format!(
+            "Initialized v{} ({} {} / {})",
+            env!("CARGO_PKG_VERSION"),
+            config.strategy.execution_mode,
+            config.strategy.symbol_hl,
+            config.strategy.symbol_bn
+        ),
+    );
+    if config.web.enabled {
+        web::spawn_read_only_web_server(config.web.bind.clone(), telemetry_hub.clone());
+    }
+
     let mut engine = MakerTakerEngine::new(
         strategy_config,
         risk_manager,
         wal,
         executor.clone(),
-    );
+    )
+    .with_telemetry(telemetry_hub);
 
     let mut snap = existing_snapshot
         .unwrap_or_else(|| EngineSnapshot::new(config.strategy.symbol_hl.clone(), config.strategy.symbol_bn.clone()));

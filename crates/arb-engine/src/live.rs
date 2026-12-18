@@ -83,6 +83,7 @@ pub struct LiveExecutor {
     bn_symbol_precision: parking_lot::RwLock<HashMap<String, (Decimal, u32, Decimal, u32)>>,
     last_nonce: AtomicU64,
     cached_ioc: parking_lot::RwLock<Option<CachedHlIoc>>,
+    hl_ioc_cache_hits: AtomicU64,
 }
 
 impl LiveExecutor {
@@ -119,6 +120,7 @@ impl LiveExecutor {
             bn_symbol_precision: parking_lot::RwLock::new(HashMap::new()),
             last_nonce: AtomicU64::new(now_ms),
             cached_ioc: parking_lot::RwLock::new(None),
+            hl_ioc_cache_hits: AtomicU64::new(0),
         })
     }
 
@@ -1280,6 +1282,7 @@ impl ExecutionClient for LiveExecutor {
                 };
                 let fresh = c.generated_at.elapsed() <= Duration::from_secs(4);
                 if same_target && price_ok && fresh {
+                    self.hl_ioc_cache_hits.fetch_add(1, Ordering::Relaxed);
                     info!(
                         symbol = symbol,
                         side = ?side,
@@ -2187,6 +2190,14 @@ impl ExecutionClient for LiveExecutor {
             orig_qty,
             executed_qty,
         })
+    }
+
+    fn hl_ioc_cache_hits(&self) -> u64 {
+        self.hl_ioc_cache_hits.load(Ordering::Relaxed)
+    }
+
+    fn is_bn_trade_ws_healthy(&self) -> bool {
+        LiveExecutor::is_bn_trade_ws_healthy(self)
     }
 }
 

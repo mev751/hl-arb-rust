@@ -1,4 +1,5 @@
 use crate::executor::{ExecutionClient, ExecutionError};
+use crate::telemetry::{ActiveOrderView, FeedStatusView, QuoteView, TelemetryHub};
 use crate::ws_feeds::{BnOrderUpdate, EngineEvent, FeedKind};
 use arb_core::{
     clocks::{unix_now_ms, unix_now_ns},
@@ -13,6 +14,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 const CANCEL_WATCHDOG_MS: u64 = 2000;
@@ -140,6 +142,10 @@ pub struct MakerTakerEngine<E: ExecutionClient + ?Sized> {
     first_open_wall_ms: Option<u64>,
     in_blackout: bool,
     jump_pause_until_ms: u64,
+
+    // Read-only live viewer telemetry hub
+    telemetry: Option<Arc<TelemetryHub>>,
+    last_telemetry_ms: u64,
 }
 
 impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
@@ -174,7 +180,103 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             first_open_wall_ms: None,
             in_blackout: false,
             jump_pause_until_ms: 0,
+            telemetry: None,
+            last_telemetry_ms: 0,
         }
+    }
+
+    pub fn with_telemetry(mut self, hub: Arc<TelemetryHub>) -> Self {
+        self.telemetry = Some(hub);
+        self
+    }
+
+    fn publish_telemetry_snapshot(&mut self, wall_ms: u64, force: bool) {
+        let Some(ref hub) = self.telemetry else {
+            return;
+        };
+        if !force && wall_ms < self.last_telemetry_ms.saturating_add(150) {
+            return;
+        }
+        self.last_telemetry_ms = wall_ms;
+
+        let feeds = FeedStatusView {
+            bn_market_ok: self.feeds.bn_market_ok,
+            bn_user_ok: self.feeds.bn_user_ok,
+            bn_ws_api_ok: self.executor.is_bn_trade_ws_healthy(),
+            hl_market_ok: self.feeds.hl_market_ok,
+            hl_trade_ok: self.feeds.hl_trade_ok,
+            hl_quote_age_ms: if self.feeds.hl_last_quote_wall_ms > 0 {
+                wall_ms.saturating_sub(self.feeds.hl_last_quote_wall_ms)
+            } else {
+                0
+            },
+            bn_quote_age_ms: if self.feeds.bn_last_quote_wall_ms > 0 {
+                wall_ms.saturating_sub(self.feeds.bn_last_quote_wall_ms)
+            } else {
+                0
+            },
+        };
+
+        let (m1_en, m1_ex) = self.effective_mode1_thresholds();
+        let (m2_en, m2_ex) = self.effective_mode2_thresholds();
+        let spread = self.latest_mid_basis_bps.to_f64().unwrap_or(0.0);
+        let quotes = QuoteView {
+            hl_bid: self
+                .hl_quote
+                .as_ref()
+                .and_then(|q| q.bid_price.to_f64())
+                .unwrap_or(0.0),
+            hl_ask: self
+                .hl_quote
+                .as_ref()
+                .and_then(|q| q.ask_price.to_f64())
+                .unwrap_or(0.0),
+            bn_bid: self
+                .bn_quote
+                .as_ref()
+                .and_then(|q| q.bid_price.to_f64())
+                .unwrap_or(0.0),
+            bn_ask: self
+                .bn_quote
+                .as_ref()
+                .and_then(|q| q.ask_price.to_f64())
+                .unwrap_or(0.0),
+            spread_bps: spread,
+            mid_basis_bps: spread,
+            ema_bps: self.ema_basis_bps,
+            mode1_entry_bps: m1_en.to_f64().unwrap_or(0.0),
+            mode1_exit_bps: m1_ex.to_f64().unwrap_or(0.0),
+            mode2_entry_bps: m2_en.to_f64().unwrap_or(0.0),
+            mode2_exit_bps: m2_ex.to_f64().unwrap_or(0.0),
+        };
+
+        let active_order = self.active_bn_order.as_ref().map(|o| ActiveOrderView {
+            client_order_id: o.client_order_id.clone(),
+            side: format!("{:?}", o.side),
+            price: o.price.to_f64().unwrap_or(0.0),
+            orig_qty: o.orig_qty.to_f64().unwrap_or(0.0),
+            cum_filled_qty: o.cum_filled_qty.to_f64().unwrap_or(0.0),
+            is_entry: o.is_entry,
+            reduce_only: o.reduce_only,
+            phase: match o.phase {
+                OrderPhase::Resting => "Resting".to_string(),
+                OrderPhase::Canceling { .. } => "Canceling".to_string(),
+            },
+            modify_count: o.modify_count,
+        });
+
+        hub.update_state(
+            wall_ms,
+            format!("{:?}", self.snapshot.state),
+            self.in_blackout,
+            self.jump_pause_until_ms.saturating_sub(wall_ms),
+            feeds,
+            quotes,
+            self.snapshot.pos_hl.net_qty.to_f64().unwrap_or(0.0),
+            self.snapshot.pos_bn.net_qty.to_f64().unwrap_or(0.0),
+            active_order,
+            self.executor.hl_ioc_cache_hits(),
+        );
     }
 
     pub fn snapshot(&self) -> &EngineSnapshot {
@@ -257,6 +359,15 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             FeedKind::HlUser => return Ok(()),
         }
 
+        if let Some(ref hub) = self.telemetry {
+            hub.push_event(
+                if healthy { "INFO" } else { "WARN" },
+                "FEED_HEALTH",
+                format!("{:?}", feed),
+                format!("{:?} {}", feed, if healthy { "UP" } else { "DOWN" }),
+            );
+        }
+
         if !healthy {
             warn!(feed = ?feed, "Feed unhealthy; pulling active Binance Maker quote and pausing quoting");
             self.cancel_active_bn_order("feed_unhealthy").await;
@@ -267,6 +378,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
         }
         self.refresh_state();
+        self.publish_telemetry_snapshot(unix_now_ms(), true);
         Ok(())
     }
 
@@ -274,8 +386,14 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         let now_blackout = self.config.is_in_blackout_utc_ms(wall_ms);
         if now_blackout && !self.in_blackout {
             info!("Entered UTC blackout window; pulling BN entry quotes and pausing new entries");
+            if let Some(ref hub) = self.telemetry {
+                hub.push_event("INFO", "BLACKOUT", "ENGINE", "Entered UTC blackout window");
+            }
         } else if !now_blackout && self.in_blackout {
             info!("Exited UTC blackout window; resuming normal BN entry quoting");
+            if let Some(ref hub) = self.telemetry {
+                hub.push_event("INFO", "BLACKOUT", "ENGINE", "Exited UTC blackout window");
+            }
         }
         self.in_blackout = now_blackout;
         now_blackout
@@ -307,10 +425,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
         }
         self.refresh_state();
+        self.publish_telemetry_snapshot(now_ms, false);
         Ok(())
     }
-
-    /// Gracefully cancel open BN orders, clean entry dust if flat on HL, and save WAL state.
     pub async fn shutdown(&mut self) -> Result<(), anyhow::Error> {
         info!("Shutting down MakerTakerEngine gracefully...");
         let _ = self
@@ -362,6 +479,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         if self.risk.is_halted() || self.snapshot.state == StrategyState::Unwind {
             self.cancel_active_bn_order("risk_halted_or_unwind").await;
             self.refresh_state();
+            self.publish_telemetry_snapshot(wall_ms, true);
             return Ok(());
         }
 
@@ -370,6 +488,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 self.cancel_active_bn_order("feeds_unhealthy_or_stale").await;
             }
             self.refresh_state();
+            self.publish_telemetry_snapshot(wall_ms, false);
             return Ok(());
         }
 
@@ -389,6 +508,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         {
             self.cancel_active_bn_order("blackout_window").await;
             self.refresh_state();
+            self.publish_telemetry_snapshot(wall_ms, true);
             return Ok(());
         }
 
@@ -412,16 +532,28 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     jump_cooldown_ms = self.config.jump_cooldown_ms,
                     "Extreme 1.2s BN price impulse detected; pulling BN Maker order immediately"
                 );
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_extreme_jump();
+                    hub.push_event(
+                        "WARN",
+                        "EXTREME_JUMP",
+                        "ENGINE",
+                        format!("Pulling {:?} due to 1.2s impulse {} bps", active.side, trig_bps),
+                    );
+                }
                 self.cancel_active_bn_order("extreme_price_jump").await;
                 self.refresh_state();
+                self.publish_telemetry_snapshot(wall_ms, true);
                 return Ok(());
             }
         }
 
+        let prev_state = self.snapshot.state;
         let desired = self.compute_desired_quote(&hl, &bn, mom, in_blackout, wall_ms);
         self.reconcile_bn_order(desired, wall_ms).await?;
         self.update_pre_signed_hl_ioc(&hl).await;
         self.refresh_state();
+        self.publish_telemetry_snapshot(wall_ms, self.snapshot.state != prev_state);
         Ok(())
     }
 
@@ -836,6 +968,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
     async fn place_bn_post_only(&mut self, want: &DesiredQuote, now_ms: u64) {
         let cl_id = format!("bn_mk_{}_{}", if want.is_entry { "en" } else { "ex" }, unix_now_ns());
         self.last_order_action_ms = now_ms;
+        let t0 = Instant::now();
 
         match self
             .executor
@@ -850,6 +983,23 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             .await
         {
             Ok(ack) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_bn_place(rtt_ms);
+                    hub.open_order_span(
+                        &cl_id,
+                        want.side,
+                        want.price.to_f64().unwrap_or(0.0),
+                        want.is_entry,
+                        now_ms,
+                    );
+                    hub.push_event(
+                        "INFO",
+                        "BN_PLACE",
+                        "BINANCE",
+                        format!("{:?} {} @ {} (entry={})", want.side, want.qty, want.price, want.is_entry),
+                    );
+                }
                 debug!(
                     cl_id = %cl_id,
                     order_id = ack.order_id,
@@ -875,10 +1025,18 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 }
             }
             Err(ExecutionError::PostOnlyRejected(msg)) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_bn_gtx_reject(rtt_ms);
+                }
                 debug!(msg = %msg, price = %want.price, "BN GTX rejected (would take); skipping without risk penalty");
             }
             Err(e) => {
                 warn!(error = %e, "Failed to place BN GTX order");
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_error();
+                    hub.push_event("WARN", "BN_PLACE_ERR", "BINANCE", format!("{}", e));
+                }
                 self.risk.record_failure(e.to_string());
             }
         }
@@ -894,6 +1052,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         };
         self.last_order_action_ms = now_ms;
         let total_orig_qty = active.cum_filled_qty + want.qty;
+        let t0 = Instant::now();
 
         match self
             .executor
@@ -907,10 +1066,27 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             .await
         {
             Ok(ack) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let is_terminal = matches!(
                     ack.status.as_str(),
                     "CANCELED" | "EXPIRED" | "FILLED" | "REJECTED"
                 );
+                let eff_px = if ack.price > Decimal::ZERO {
+                    ack.price
+                } else {
+                    want.price
+                };
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_bn_modify(rtt_ms);
+                    if is_terminal {
+                        hub.close_order_span(&active.client_order_id, unix_now_ms(), &ack.status);
+                    } else {
+                        hub.update_order_span_price(
+                            &active.client_order_id,
+                            eff_px.to_f64().unwrap_or(0.0),
+                        );
+                    }
+                }
                 let key = Self::order_tracking_key(&active.client_order_id, ack.order_id);
                 let prev_accounted = self.order_accounted_qty(&key).max(active.cum_filled_qty);
                 if ack.executed_qty > prev_accounted {
@@ -978,6 +1154,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 }
             }
             Err(ExecutionError::PostOnlyRejected(msg)) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_bn_gtx_reject(rtt_ms);
+                    hub.close_order_span(&active.client_order_id, unix_now_ms(), "GTX_REJECT");
+                }
                 debug!(
                     cl_id = %active.client_order_id,
                     msg = %msg,
@@ -997,6 +1178,10 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 self.reconcile_bn_order_via_rest().await;
             }
             Err(e) => {
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_error();
+                    hub.push_event("WARN", "BN_MODIFY_ERR", "BINANCE", format!("{}", e));
+                }
                 warn!(
                     cl_id = %active.client_order_id,
                     error = %e,
@@ -1019,6 +1204,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
 
         let now_ms = unix_now_ms();
         self.last_order_action_ms = now_ms;
+        let t0 = Instant::now();
 
         match self
             .executor
@@ -1030,6 +1216,10 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             .await
         {
             Ok(()) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_bn_cancel(rtt_ms);
+                }
                 debug!(cl_id = %active.client_order_id, reason = reason, "Sent cancel for BN Maker order; waiting terminal WS status");
                 active.phase = OrderPhase::Canceling { sent_at_ms: now_ms };
                 self.active_bn_order = Some(active);
@@ -1042,6 +1232,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                 self.reconcile_bn_order_via_rest().await;
             }
             Err(e) => {
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_error();
+                }
                 warn!(cl_id = %active.client_order_id, error = %e, "BN cancel failed; querying order state");
                 active.phase = OrderPhase::Canceling { sent_at_ms: now_ms };
                 self.active_bn_order = Some(active);
@@ -1134,6 +1327,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     self.record_order_accounted_qty(&key, prev_accounted);
                 }
                 if terminal {
+                    if let Some(ref hub) = self.telemetry {
+                        hub.close_order_span(&active.client_order_id, unix_now_ms(), &ack.status);
+                    }
                     self.active_bn_order = None;
                     let _ = self.hedge_delta_if_needed().await;
                     let _ = self.cleanup_entry_dust_if_needed().await;
@@ -1141,6 +1337,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
             Err(ExecutionError::OrderNotFound(_)) => {
                 // Unknown to Binance -> clear local resting handle
+                if let Some(ref hub) = self.telemetry {
+                    hub.close_order_span(&active.client_order_id, unix_now_ms(), "NOT_FOUND");
+                }
                 self.active_bn_order = None;
                 let _ = self.hedge_delta_if_needed().await;
                 let _ = self.cleanup_entry_dust_if_needed().await;
@@ -1258,6 +1457,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         );
 
         if is_terminal && matches_active {
+            if let Some(ref hub) = self.telemetry {
+                hub.close_order_span(&upd.client_order_id, unix_now_ms(), &upd.order_status);
+            }
             if let Some(active) = self.active_bn_order.take() {
                 // Reconcile any fill missed prior to terminal event
                 let prev_accounted = self.order_accounted_qty(&key).max(active.cum_filled_qty);
@@ -1297,6 +1499,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         }
 
         self.refresh_state();
+        self.publish_telemetry_snapshot(unix_now_ms(), true);
         Ok(())
     }
 
@@ -1344,6 +1547,34 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         }
         self.round.total_fees += fill.fee;
         self.snapshot.pos_bn.apply_fill(&fill);
+        if let Some(ref hub) = self.telemetry {
+            hub.inc_bn_fill();
+            let hl_ref_px = self
+                .hl_quote
+                .as_ref()
+                .map(|q| {
+                    if fill.side == OrderSide::Sell {
+                        q.ask_price
+                    } else {
+                        q.bid_price
+                    }
+                })
+                .and_then(|d| d.to_f64())
+                .unwrap_or(0.0);
+            hub.record_bn_fill_for_markout(
+                unix_now_ms(),
+                fill.side,
+                fill.price.to_f64().unwrap_or(0.0),
+                hl_ref_px,
+                is_entry,
+            );
+            hub.push_event(
+                "INFO",
+                "BN_FILL",
+                "BINANCE",
+                format!("{:?} {} @ {}", fill.side, fill.qty, fill.price),
+            );
+        }
         self.maybe_finalize_round()?;
         Ok(())
     }
@@ -1444,6 +1675,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     "Dispatching HL IOC Leg 2 hedge"
                 );
 
+                let hl_t0 = Instant::now();
                 match self
                     .executor
                     .submit_hl_ioc_with_opts(
@@ -1457,11 +1689,42 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     .await
                 {
                     Ok(hl_fill) => {
+                        let rtt_ms = hl_t0.elapsed().as_secs_f64() * 1000.0;
+                        let slip_bps = if best_px > Decimal::ZERO && hl_fill.price > Decimal::ZERO {
+                            let raw = if is_buy {
+                                (hl_fill.price - best_px) / best_px * dec!(10_000)
+                            } else {
+                                (best_px - hl_fill.price) / best_px * dec!(10_000)
+                            };
+                            raw.to_f64()
+                        } else {
+                            None
+                        };
+                        let fill_px = hl_fill.price;
+                        let fill_qty = hl_fill.qty;
+                        let cache_hits = self.executor.hl_ioc_cache_hits();
                         self.apply_hl_fill(hl_fill, is_buy)?;
+                        if let Some(ref hub) = self.telemetry {
+                            hub.record_hl_hedge(rtt_ms, slip_bps, cache_hits);
+                            hub.push_event(
+                                "INFO",
+                                "HL_HEDGE",
+                                "HYPERLIQUID",
+                                format!("{:?} {} @ {} ({:.1}ms)", side, fill_qty, fill_px, rtt_ms),
+                            );
+                        }
                         hedged = true;
                         break;
                     }
                     Err(ExecutionError::ZeroFill) => {
+                        if let Some(ref hub) = self.telemetry {
+                            hub.push_event(
+                                "WARN",
+                                "HL_ZERO_FILL",
+                                "HYPERLIQUID",
+                                format!("Attempt {} ZeroFill slip={} bps", attempt, slip_bps),
+                            );
+                        }
                         warn!(
                             attempt = attempt,
                             slip_bps = %slip_bps,
@@ -1966,6 +2229,22 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         );
 
         {
+            if let Some(ref hub) = self.telemetry {
+                hub.record_completed_trade(trade.clone());
+                hub.push_event(
+                    if net_pnl >= Decimal::ZERO {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    },
+                    "TRADE",
+                    "ENGINE",
+                    format!(
+                        "Round {}: net={} gross={} fees={}",
+                        outcome, net_pnl, gross_pnl, fees
+                    ),
+                );
+            }
             let mut wal = self.wal.lock();
             wal.log_trade(&trade)?;
             self.snapshot.completed_trades.push(trade);

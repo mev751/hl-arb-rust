@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>hl-arb-rust · Read-Only Live Cockpit</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121822;
+    --panel-alt: #161e2b;
+    --border: #233044;
+    --text: #e6edf3;
+    --muted: #8b9bb4;
+    --green: #2ee59d;
+    --red: #ff5c7a;
+    --amber: #f5b942;
+    --blue: #4ea1ff;
+    --cyan: #45d1e8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 14px 16px 28px;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.4;
+  }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .warn { color: var(--amber); }
+  .muted { color: var(--muted); }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 14px; margin-bottom: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.3px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+  }
+  .pill.ro { border-color: rgba(78,161,255,0.45); color: var(--blue); background: rgba(78,161,255,0.1); }
+  .pill.ok { border-color: rgba(46,229,157,0.4); color: var(--green); background: rgba(46,229,157,0.08); }
+  .pill.bad { border-color: rgba(255,92,122,0.45); color: var(--red); background: rgba(255,92,122,0.1); }
+  .pill.warn { border-color: rgba(245,185,66,0.45); color: var(--amber); background: rgba(245,185,66,0.1); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .feeds { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .grid-4 {
+    display: grid; grid-template-columns: repeat(4, minmax(230px, 1fr));
+    gap: 12px; margin-bottom: 12px;
+  }
+  @media (max-width: 1180px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 680px) { .grid-4 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .card h2 {
+    margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px;
+    color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+  }
+  .big { font-size: 21px; font-weight: 700; margin-bottom: 6px; }
+  .kv { display: flex; justify-content: space-between; padding: 2px 0; gap: 8px; }
+  .kv span:first-child { color: var(--muted); }
+  .charts-row {
+    display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-bottom: 12px;
+  }
+  @media (max-width: 1000px) { .charts-row { grid-template-columns: 1fr; } }
+  .chart-wrap { position: relative; height: 260px; width: 100%; }
+  canvas, svg { display: block; width: 100%; height: 100%; }
+  .btn-group { display: inline-flex; gap: 4px; }
+  .btn {
+    background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+  }
+  .btn.active { color: var(--text); border-color: var(--blue); background: rgba(78,161,255,0.14); }
+  .bottom-grid {
+    display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px;
+  }
+  @media (max-width: 1100px) { .bottom-grid { grid-template-columns: 1fr; } }
+  .tabs { display: flex; gap: 6px; align-items: center; }
+  .tbl-wrap { max-height: 310px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: right; padding: 5px 7px; border-bottom: 1px solid rgba(35,48,68,0.65); white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 600; font-size: 11px; }
+  .logs { max-height: 310px; overflow: auto; font-family: var(--mono); font-size: 11.5px; }
+  .log-row { padding: 3px 4px; border-bottom: 1px solid rgba(35,48,68,0.45); display: flex; gap: 8px; }
+  .log-row .ts { color: var(--muted); flex: 0 0 72px; }
+  .log-row .lvl { flex: 0 0 42px; font-weight: 700; }
+  .log-row .kind { flex: 0 0 98px; color: var(--cyan); }
+  .log-row .msg { color: var(--text); word-break: break-word; }
+  .filter-bar { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+  input[type="text"] {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; flex: 1; min-width: 120px;
+  }
+  .order-box {
+    margin-top: 6px; padding: 6px 8px; border-radius: 6px;
+    background: var(--panel-alt); border: 1px solid var(--border); font-size: 11.5px;
+  }
+  .markout-grid { display: grid; grid-template-columns: 36px repeat(4, 1fr); gap: 4px; text-align: right; font-size: 12px; }
+  .markout-grid .hdr { color: var(--muted); font-size: 11px; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+  .markout-grid .lbl { text-align: left; color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>hl-arb-rust</h1>
+    <span class="pill ro">READ-ONLY</span>
+    <span id="hdr-ver" class="pill mono">v--</span>
+    <span id="hdr-pair" class="pill mono">-- / --</span>
+    <span id="hdr-mode" class="pill">--</span>
+    <span id="hdr-state" class="pill">--</span>
+    <span id="hdr-flags" class="pill warn" style="display:none"></span>
+  </div>
+  <div class="feeds">
+    <span id="f-bn-mkt" class="pill"><span class="dot"></span>BN MKT</span>
+    <span id="f-bn-usr" class="pill"><span class="dot"></span>BN USR</span>
+    <span id="f-bn-api" class="pill"><span class="dot"></span>BN WS-API</span>
+    <span id="f-hl-mkt" class="pill"><span class="dot"></span>HL MKT</span>
+    <span id="f-hl-trd" class="pill"><span class="dot"></span>HL TRD</span>
+    <span id="hdr-ages" class="pill mono muted">age --/-- ms</span>
+    <span id="hdr-uptime" class="pill mono muted">up 0s</span>
+    <span id="hdr-sse" class="pill"><span class="dot"></span>SSE</span>
+  </div>
+</header>
+
+<section class="grid-4">
+  <div class="card">
+    <h2><span>Market &amp; Basis</span><span class="mono" id="q-ema">EMA -- bps</span></h2>
+    <div class="big mono" id="q-spread">-- bps</div>
+    <div class="kv"><span>HL B / A</span><span class="mono" id="q-hl">-- / --</span></div>
+    <div class="kv"><span>BN B / A</span><span class="mono" id="q-bn">-- / --</span></div>
+    <div class="kv"><span>M1 En / Ex</span><span class="mono" id="q-m1">-- / -- bps</span></div>
+    <div class="kv"><span>M2 En / Ex</span><span class="mono" id="q-m2">-- / -- bps</span></div>
+  </div>
+
+  <div class="card">
+    <h2><span>Positions &amp; Realized PnL</span><span class="mono" id="p-trades">0 trades</span></h2>
+    <div class="big mono" id="p-pnl">$0.0000</div>
+    <div class="kv"><span>HL / BN Pos</span><span class="mono" id="p-pos">0.00 / 0.00</span></div>
+    <div class="kv"><span>Unhedged Delta</span><span class="mono" id="p-delta">0.0000</span></div>
+    <div class="kv"><span>Total Fees</span><span class="mono" id="p-fees">$0.0000</span></div>
+    <div class="kv"><span>Win Rate (Net / Gross)</span><span class="mono" id="p-win">-- / --</span></div>
+  </div>
+
+  <div class="card">
+    <h2><span>Execution &amp; Latency</span><span class="mono" id="l-cache">cache hits: 0</span></h2>
+    <div class="big mono" id="l-hl-rtt">HL p50 -- ms</div>
+    <div class="kv"><span>HL p90 / last</span><span class="mono" id="l-hl-extra">-- / -- ms</span></div>
+    <div class="kv"><span>HL Slip avg / med</span><span class="mono" id="l-hl-slip">-- / -- bps</span></div>
+    <div class="kv"><span>BN Action p50 / last</span><span class="mono" id="l-bn-rtt">-- / -- ms</span></div>
+    <div class="kv"><span>Places / Mods / GTXRej / Fills</span><span class="mono" id="l-counts">0 / 0 / 0 / 0</span></div>
+    <div class="order-box mono" id="active-order">No resting BN order</div>
+  </div>
+
+  <div class="card">
+    <h2><span>Multi-Horizon Markouts</span><span class="mono" id="m-count">0 fills</span></h2>
+    <div class="markout-grid mono" style="margin-top:8px">
+      <div class="hdr"></div><div class="hdr">250ms</div><div class="hdr">1s</div><div class="hdr">5s</div><div class="hdr">30s</div>
+      <div class="lbl">BN</div>
+      <div id="mk-bn-250">--</div><div id="mk-bn-1s">--</div><div id="mk-bn-5s">--</div><div id="mk-bn-30s">--</div>
+      <div class="lbl">HL</div>
+      <div id="mk-hl-250">--</div><div id="mk-hl-1s">--</div><div id="mk-hl-5s">--</div><div id="mk-hl-30s">--</div>
+    </div>
+    <div style="margin-top:12px" class="muted">
+      Signed vs fill price (+ favorable, - adverse toxicity).
+    </div>
+    <div class="kv" style="margin-top:6px"><span>Cancels / Hedges / Jumps / Err</span><span class="mono" id="l-counts2">0 / 0 / 0 / 0</span></div>
+  </div>
+</section>
+
+<section class="charts-row">
+  <div class="card">
+    <h2>
+      <span>Spread, EMA &amp; Entry Thresholds (bps)</span>
+      <span class="btn-group">
+        <button class="btn" data-win="300000">5m</button>
+        <button class="btn active" data-win="900000">15m</button>
+        <button class="btn" data-win="3600000">1h</button>
+        <button class="btn" data-win="0">All</button>
+      </span>
+    </h2>
+    <div class="chart-wrap"><canvas id="spread-canvas"></canvas></div>
+  </div>
+  <div class="card">
+    <h2><span>Cumulative Net PnL (USDT)</span><span class="mono muted" id="hist-interval">1s grid</span></h2>
+    <div class="chart-wrap"><svg id="pnl-svg" viewBox="0 0 420 220" preserveAspectRatio="none"></svg></div>
+  </div>
+</section>
+
+<section class="bottom-grid">
+  <div class="card">
+    <h2>
+      <span class="tabs">
+        <button class="btn active" id="tab-trades">Round-Trip Trades</button>
+        <button class="btn" id="tab-markouts">Markout Samples</button>
+      </span>
+      <span class="mono muted" id="tbl-meta">0 rows</span>
+    </h2>
+    <div class="tbl-wrap" id="pane-trades">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Dir</th><th>Qty</th><th>En Basis</th><th>Ex Basis</th><th>Gross</th><th>Fees</th><th>Net PnL</th></tr>
+        </thead>
+        <tbody id="trades-body" class="mono"></tbody>
+      </table>
+    </div>
+    <div class="tbl-wrap" id="pane-markouts" style="display:none">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Side</th><th>Role</th><th>Fill Px</th><th>BN 250m</th><th>BN 1s</th><th>BN 5s</th><th>BN 30s</th><th>HL 1s</th></tr>
+        </thead>
+        <tbody id="markouts-body" class="mono"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span>Event Log</span><span class="mono muted" id="log-count">0 events</span></h2>
+    <div class="filter-bar">
+      <input type="text" id="log-filter" placeholder="Filter level / kind / message..." />
+      <button class="btn active" id="log-autoscroll">Auto-scroll</button>
+    </div>
+    <div class="logs" id="logs-box"></div>
+  </div>
+</section>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '--' : Number(v).toFixed(d);
+  const fmtSigned = (v, d = 2) => {
+    if (v === null || v === undefined || Number.isNaN(v)) return '--';
+    const n = Number(v);
+    return (n >= 0 ? '+' : '') + n.toFixed(d);
+  };
+  const clsSigned = (v) => (v === null || v === undefined) ? '' : (v >= 0 ? 'pos' : 'neg');
+  const fmtTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
+  const fmtDuration = (secs) => {
+    const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
+    return h > 0 ? `${h}h${m}m` : (m > 0 ? `${m}m${s}s` : `${s}s`);
+  };
+
+  let historyData = { points: [], sample_interval_ms: 1000, order_spans: [], trades: [], markouts: [] };
+  let allEvents = [];
+  let winMs = 900000;
+  let autoScroll = true;
+
+  function setFeedPill(id, ok) {
+    const el = $(id);
+    el.classList.remove('ok', 'bad');
+    el.classList.add(ok ? 'ok' : 'bad');
+  }
+
+  function renderMarkoutCell(el, val) {
+    el.textContent = fmtSigned(val, 2);
+    el.className = clsSigned(val);
+  }
+
+  function renderState(s) {
+    if (!s) return;
+    $('hdr-ver').textContent = 'v' + (s.app_version || '--');
+    $('hdr-pair').textContent = `${s.symbol_hl || '--'} / ${s.symbol_bn || '--'}`;
+    $('hdr-mode').textContent = s.dry_run ? `${s.execution_mode} (DRY)` : (s.execution_mode || '--');
+    const stEl = $('hdr-state');
+    stEl.textContent = s.state || '--';
+    stEl.className = 'pill ' + (s.state === 'Halted' || s.state === 'Unwind' ? 'bad' : (s.state === 'QuotingEntry' || s.state === 'QuotingExit' || s.state === 'Open' ? 'ok' : ''));
+
+    const flags = [];
+    if (s.in_blackout) flags.push('BLACKOUT');
+    if ((s.jump_pause_remaining_ms || 0) > 0) flags.push(`JUMP PAUSE ${s.jump_pause_remaining_ms}ms`);
+    if (flags.length) {
+      $('hdr-flags').style.display = '';
+      $('hdr-flags').textContent = flags.join(' · ');
+    } else {
+      $('hdr-flags').style.display = 'none';
+    }
+
+    const f = s.feeds || {};
+    setFeedPill('f-bn-mkt', f.bn_market_ok);
+    setFeedPill('f-bn-usr', f.bn_user_ok);
+    setFeedPill('f-bn-api', f.bn_ws_api_ok);
+    setFeedPill('f-hl-mkt', f.hl_market_ok);
+    setFeedPill('f-hl-trd', f.hl_trade_ok);
+    $('hdr-ages').textContent = `age ${f.hl_quote_age_ms ?? 0}/${f.bn_quote_age_ms ?? 0} ms`;
+    $('hdr-uptime').textContent = 'up ' + fmtDuration(s.uptime_secs || 0);
+
+    const q = s.quotes || {};
+    $('q-spread').textContent = fmtSigned(q.spread_bps, 2) + ' bps';
+    $('q-spread').className = 'big mono ' + clsSigned(q.spread_bps);
+    $('q-ema').textContent = 'EMA ' + fmtSigned(q.ema_bps, 2) + ' bps';
+    $('q-hl').textContent = `${fmt(q.hl_bid, 4)} / ${fmt(q.hl_ask, 4)}`;
+    $('q-bn').textContent = `${fmt(q.bn_bid, 4)} / ${fmt(q.bn_ask, 4)}`;
+    $('q-m1').textContent = `${fmt(q.mode1_entry_bps, 2)} / ${fmt(q.mode1_exit_bps, 2)} bps`;
+    $('q-m2').textContent = `${fmt(q.mode2_entry_bps, 2)} / ${fmt(q.mode2_exit_bps, 2)} bps`;
+
+    const p = s.positions || {};
+    $('p-pnl').textContent = (p.total_realized_pnl >= 0 ? '+$' : '-$') + Math.abs(p.total_realized_pnl || 0).toFixed(4);
+    $('p-pnl').className = 'big mono ' + clsSigned(p.total_realized_pnl);
+    $('p-trades').textContent = `${p.trade_count || 0} trades`;
+    $('p-pos').textContent = `${fmt(p.pos_hl, 3)} / ${fmt(p.pos_bn, 3)}`;
+    $('p-delta').textContent = fmtSigned(p.unhedged_delta, 4);
+    $('p-delta').className = 'mono ' + (Math.abs(p.unhedged_delta || 0) > 0.01 ? 'warn' : '');
+    $('p-fees').textContent = '$' + fmt(p.total_fees, 4);
+    const tc = p.trade_count || 0;
+    const netWr = tc > 0 ? ((p.win_count / tc) * 100).toFixed(1) + '%' : '--';
+    const grWr = tc > 0 ? ((p.gross_win_count / tc) * 100).toFixed(1) + '%' : '--';
+    $('p-win').textContent = `${netWr} / ${grWr}`;
+
+    const l = s.latency || {};
+    const c = s.counters || {};
+    $('l-cache').textContent = `cache hits: ${c.hl_cache_hits || 0}`;
+    $('l-hl-rtt').textContent = `HL p50 ${fmt(l.hl_rtt_p50_ms, 1)} ms`;
+    $('l-hl-extra').textContent = `${fmt(l.hl_rtt_p90_ms, 1)} / ${fmt(l.hl_rtt_last_ms, 1)} ms`;
+    $('l-hl-slip').textContent = `${fmtSigned(l.hl_slip_avg_bps, 2)} / ${fmtSigned(l.hl_slip_med_bps, 2)} bps`;
+    $('l-bn-rtt').textContent = `${fmt(l.bn_action_p50_ms, 1)} / ${fmt(l.bn_action_last_ms, 1)} ms`;
+    $('l-counts').textContent = `${c.bn_places||0} / ${c.bn_modifies||0} / ${c.bn_gtx_rejects||0} / ${c.bn_fills||0}`;
+    $('l-counts2').textContent = `${c.bn_cancels||0} / ${c.hl_hedges||0} / ${c.extreme_jumps||0} / ${c.error_count||0}`;
+
+    const ao = s.active_order;
+    if (ao) {
+      $('active-order').innerHTML = `<span class="${ao.side === 'Buy' ? 'pos' : 'neg'}">${ao.side}</span> ${ao.orig_qty} @ <b>${ao.price}</b> (${ao.is_entry ? 'ENTRY' : 'EXIT'}, mod=${ao.modify_count}, ${ao.phase})`;
+    } else {
+      $('active-order').textContent = 'No resting BN order';
+    }
+
+    const mk = s.markouts || {};
+    $('m-count').textContent = `${mk.count_total || 0} fills`;
+    renderMarkoutCell($('mk-bn-250'), mk.bn_250ms_bps);
+    renderMarkoutCell($('mk-bn-1s'), mk.bn_1s_bps);
+    renderMarkoutCell($('mk-bn-5s'), mk.bn_5s_bps);
+    renderMarkoutCell($('mk-bn-30s'), mk.bn_30s_bps);
+    renderMarkoutCell($('mk-hl-250'), mk.hl_250ms_bps);
+    renderMarkoutCell($('mk-hl-1s'), mk.hl_1s_bps);
+    renderMarkoutCell($('mk-hl-5s'), mk.hl_5s_bps);
+    renderMarkoutCell($('mk-hl-30s'), mk.hl_30s_bps);
+
+    // Append live point locally between full history refreshes so chart stays fluid
+    if (q.hl_bid > 0 && q.bn_bid > 0) {
+      const pts = historyData.points;
+      const last = pts[pts.length - 1];
+      if (!last || s.ts_ms - last.ts_ms >= Math.max(1000, historyData.sample_interval_ms || 1000)) {
+        pts.push({
+          ts_ms: s.ts_ms,
+          hl_mid: (q.hl_bid + q.hl_ask) * 0.5,
+          bn_mid: (q.bn_bid + q.bn_ask) * 0.5,
+          spread_bps: q.spread_bps,
+          ema_bps: q.ema_bps,
+          m1_en: q.mode1_entry_bps,
+          m2_en: q.mode2_entry_bps,
+          pos_hl: p.pos_hl || 0,
+          net_pnl: p.total_realized_pnl || 0,
+        });
+        if (pts.length > 3600) pts.shift();
+        drawSpreadChart();
+        drawPnlSvg();
+      }
+    }
+  }
+
+  function drawSpreadChart() {
+    const canvas = $('spread-canvas');
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(300, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(180, Math.floor(rect.height * dpr));
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const W = rect.width, H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+
+    let pts = historyData.points || [];
+    if (winMs > 0 && pts.length > 0) {
+      const cutoff = pts[pts.length - 1].ts_ms - winMs;
+      pts = pts.filter(p => p.ts_ms >= cutoff);
+    }
+    if (pts.length < 2) {
+      ctx.fillStyle = '#8b9bb4';
+      ctx.font = '12px sans-serif';
+      ctx.fillText('Waiting for live quote history...', 16, 28);
+      return;
+    }
+
+    const pad = { l: 46, r: 12, t: 12, b: 22 };
+    const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
+    const minT = pts[0].ts_ms, maxT = Math.max(minT + 1, pts[pts.length - 1].ts_ms);
+    let minY = Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      minY = Math.min(minY, p.spread_bps, p.m2_en, p.ema_bps ?? p.spread_bps);
+      maxY = Math.max(maxY, p.spread_bps, p.m1_en, p.ema_bps ?? p.spread_bps);
+    }
+    if (minY === maxY) { minY -= 5; maxY += 5; }
+    const padY = (maxY - minY) * 0.1;
+    minY -= padY; maxY += padY;
+    const xOf = t => pad.l + ((t - minT) / (maxT - minT)) * cw;
+    const yOf = v => pad.t + (1 - (v - minY) / (maxY - minY)) * ch;
+
+    ctx.strokeStyle = 'rgba(139,155,180,0.16)';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#8b9bb4';
+    ctx.font = '11px monospace';
+    for (let i = 0; i <= 4; i++) {
+      const v = minY + ((maxY - minY) * i) / 4;
+      const y = yOf(v);
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+      ctx.fillText(v.toFixed(1), 4, y + 3);
+    }
+    if (minY < 0 && maxY > 0) {
+      const y0 = yOf(0);
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath(); ctx.moveTo(pad.l, y0); ctx.lineTo(W - pad.r, y0); ctx.stroke();
+    }
+
+    const plotLine = (getter, color, dashed = false) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = dashed ? 1.2 : 1.7;
+      if (dashed) ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      let started = false;
+      for (const p of pts) {
+        const val = getter(p);
+        if (val === null || val === undefined) continue;
+        const x = xOf(p.ts_ms), y = yOf(val);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    plotLine(p => p.m1_en, 'rgba(46,229,157,0.55)', true);
+    plotLine(p => p.m2_en, 'rgba(255,92,122,0.55)', true);
+    plotLine(p => p.spread_bps, '#4ea1ff', false);
+    plotLine(p => p.ema_bps, '#f5b942', false);
+
+    // Highlight order spans on timeline bottom edge
+    for (const sp of (historyData.order_spans || [])) {
+      if ((sp.end_ms || maxT) < minT || sp.start_ms > maxT) continue;
+      const sx = Math.max(pad.l, xOf(sp.start_ms));
+      const ex = Math.min(W - pad.r, xOf(sp.end_ms || maxT));
+      ctx.fillStyle = sp.outcome === 'FILLED' ? '#2ee59d' : (sp.outcome === 'Resting' ? '#45d1e8' : 'rgba(139,155,180,0.45)');
+      ctx.fillRect(sx, H - pad.b + 2, Math.max(2, ex - sx), 4);
+    }
+    ctx.fillStyle = '#8b9bb4';
+    ctx.fillText(fmtTime(minT), pad.l, H - 5);
+    ctx.fillText(fmtTime(maxT), W - pad.r - 56, H - 5);
+  }
+
+  function drawPnlSvg() {
+    const svg = $('pnl-svg');
+    const trades = historyData.trades || [];
+    const pts = historyData.points || [];
+    let series = [];
+    if (trades.length > 0) {
+      let acc = 0;
+      series.push(0);
+      for (const tr of trades) {
+        acc += Number(tr.net_pnl_usdt || 0);
+        series.push(acc);
+      }
+    } else if (pts.length > 1) {
+      series = pts.map(p => Number(p.net_pnl || 0));
+    }
+    if (series.length < 2) {
+      svg.innerHTML = `<text x="14" y="28" fill="#8b9bb4" font-size="12">No PnL history yet</text>`;
+      return;
+    }
+    const W = 420, H = 220, p = 18;
+    let mn = Math.min(0, ...series), mx = Math.max(0.001, ...series);
+    if (mn === mx) { mn -= 1; mx += 1; }
+    const xOf = i => p + (i / (series.length - 1)) * (W - p * 2);
+    const yOf = v => p + (1 - (v - mn) / (mx - mn)) * (H - p * 2);
+    const y0 = yOf(0);
+    const d = series.map((v, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+    const last = series[series.length - 1];
+    const col = last >= 0 ? '#2ee59d' : '#ff5c7a';
+    svg.innerHTML = `
+      <line x1="${p}" y1="${y0}" x2="${W-p}" y2="${y0}" stroke="rgba(139,155,180,0.3)" stroke-dasharray="3,3"/>
+      <path d="${d}" fill="none" stroke="${col}" stroke-width="2.2"/>
+      <text x="${W-p-4}" y="16" text-anchor="end" fill="${col}" font-family="monospace" font-size="12">${last >= 0 ? '+' : ''}${last.toFixed(4)} USDT</text>
+    `;
+  }
+
+  function renderTables() {
+    const trades = (historyData.trades || []).slice().reverse();
+    $('trades-body').innerHTML = trades.map(tr => {
+      const net = Number(tr.net_pnl_usdt || 0);
+      const tMs = tr.exit_time_ns ? Math.floor(Number(tr.exit_time_ns) / 1e6) : 0;
+      const dir = tr.direction === 'LongSpread' ? 'LONG' : 'SHORT';
+      return `<tr>
+        <td>${tMs ? fmtTime(tMs) : '--'}</td>
+        <td>${dir}</td>
+        <td>${fmt(tr.entry_qty, 3)}</td>
+        <td>${fmt(tr.entry_basis_bps, 2)}</td>
+        <td>${fmt(tr.exit_basis_bps, 2)}</td>
+        <td class="${clsSigned(Number(tr.gross_pnl_usdt))}">${fmtSigned(tr.gross_pnl_usdt, 4)}</td>
+        <td>${fmt(tr.total_fees_usdt, 4)}</td>
+        <td class="${clsSigned(net)}">${fmtSigned(net, 4)}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="8" style="text-align:center" class="muted">No completed round-trips yet</td></tr>';
+
+    const mks = (historyData.markouts || []).slice().reverse();
+    $('markouts-body').innerHTML = mks.map(m => `<tr>
+      <td>${fmtTime(m.ts_ms)}</td>
+      <td class="${m.side === 'Buy' ? 'pos' : 'neg'}">${m.side}</td>
+      <td>${m.is_entry ? 'EN' : 'EX'}</td>
+      <td>${fmt(m.fill_px, 4)}</td>
+      <td class="${clsSigned(m.bn_250ms)}">${fmtSigned(m.bn_250ms, 2)}</td>
+      <td class="${clsSigned(m.bn_1s)}">${fmtSigned(m.bn_1s, 2)}</td>
+      <td class="${clsSigned(m.bn_5s)}">${fmtSigned(m.bn_5s, 2)}</td>
+      <td class="${clsSigned(m.bn_30s)}">${fmtSigned(m.bn_30s, 2)}</td>
+      <td class="${clsSigned(m.hl_1s)}">${fmtSigned(m.hl_1s, 2)}</td>
+    </tr>`).join('') || '<tr><td colspan="9" style="text-align:center" class="muted">No fill markouts yet</td></tr>';
+
+    const isTrades = $('pane-trades').style.display !== 'none';
+    $('tbl-meta').textContent = isTrades ? `${trades.length} trades` : `${mks.length} samples`;
+  }
+
+  function renderLogs() {
+    const q = ($('log-filter').value || '').trim().toLowerCase();
+    const list = q ? allEvents.filter(e =>
+      e.level.toLowerCase().includes(q) || e.kind.toLowerCase().includes(q) ||
+      e.venue.toLowerCase().includes(q) || e.summary.toLowerCase().includes(q)
+    ) : allEvents;
+    $('log-count').textContent = `${list.length} events`;
+    const box = $('logs-box');
+    box.innerHTML = list.slice(-300).map(e => {
+      const lc = e.level === 'ERROR' ? 'neg' : (e.level === 'WARN' ? 'warn' : 'pos');
+      return `<div class="log-row"><span class="ts">${fmtTime(e.ts_ms)}</span><span class="lvl ${lc}">${e.level}</span><span class="kind">${e.kind}</span><span class="msg"></span></div>`;
+    }).join('');
+    // Assign textContent safely so event messages cannot inject HTML
+    const rows = box.querySelectorAll('.log-row .msg');
+    const slice = list.slice(-300);
+    rows.forEach((node, idx) => { node.textContent = `[${slice[idx].venue}] ${slice[idx].summary}`; });
+    if (autoScroll) box.scrollTop = box.scrollHeight;
+  }
+
+  async function refreshHistoryAndLogs() {
+    try {
+      const [hr, lr] = await Promise.all([fetch('/history.json'), fetch('/logs.json')]);
+      if (hr.ok) {
+        historyData = await hr.json();
+        $('hist-interval').textContent = `${Math.round((historyData.sample_interval_ms || 1000) / 1000)}s grid`;
+        drawSpreadChart();
+        drawPnlSvg();
+        renderTables();
+      }
+      if (lr.ok) {
+        const lp = await lr.json();
+        allEvents = lp.events || [];
+        renderLogs();
+      }
+    } catch (_) {}
+  }
+
+  function connectSse() {
+    const sseEl = $('hdr-sse');
+    const es = new EventSource('/events');
+    es.onopen = () => { sseEl.className = 'pill ok'; sseEl.innerHTML = '<span class="dot"></span>LIVE SSE'; };
+    es.onerror = () => { sseEl.className = 'pill bad'; sseEl.innerHTML = '<span class="dot"></span>RECONNECT'; };
+    es.addEventListener('state', ev => {
+      try { renderState(JSON.parse(ev.data)); } catch (_) {}
+    });
+    es.addEventListener('logs', ev => {
+      try {
+        const batch = JSON.parse(ev.data);
+        if (Array.isArray(batch) && batch.length) {
+          allEvents.push(...batch);
+          if (allEvents.length > 2000) allEvents = allEvents.slice(-2000);
+          renderLogs();
+        }
+      } catch (_) {}
+    });
+  }
+
+  document.querySelectorAll('[data-win]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-win]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      winMs = Number(btn.getAttribute('data-win'));
+      drawSpreadChart();
+    });
+  });
+
+  $('tab-trades').addEventListener('click', () => {
+    $('tab-trades').classList.add('active'); $('tab-markouts').classList.remove('active');
+    $('pane-trades').style.display = ''; $('pane-markouts').style.display = 'none';
+    renderTables();
+  });
+  $('tab-markouts').addEventListener('click', () => {
+    $('tab-markouts').classList.add('active'); $('tab-trades').classList.remove('active');
+    $('pane-markouts').style.display = ''; $('pane-trades').style.display = 'none';
+    renderTables();
+  });
+  $('log-filter').addEventListener('input', renderLogs);
+  $('log-autoscroll').addEventListener('click', () => {
+    autoScroll = !autoScroll;
+    $('log-autoscroll').classList.toggle('active', autoScroll);
+  });
+  window.addEventListener('resize', drawSpreadChart);
+
+  fetch('/state.json').then(r => r.json()).then(renderState).catch(() => {});
+  refreshHistoryAndLogs();
+  setInterval(refreshHistoryAndLogs, 5000);
+  connectSse();
+})();
+</script>
+</body>
+</html>

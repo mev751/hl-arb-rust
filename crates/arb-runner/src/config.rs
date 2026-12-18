@@ -10,6 +10,29 @@ pub struct AppConfig {
     pub strategy: StrategySettings,
     pub risk: RiskSettings,
     pub venues: VenueSettings,
+    #[serde(default)]
+    pub web: WebSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_web_bind")]
+    pub bind: String,
+}
+
+fn default_web_bind() -> String {
+    "127.0.0.1:8787".to_string()
+}
+
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_web_bind(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

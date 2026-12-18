@@ -171,6 +171,14 @@ pub trait ExecutionClient: Send + Sync {
     async fn cancel_hl_all_open_orders(&self, symbol: &str) -> Result<(), ExecutionError>;
 
     async fn query_hl_order(&self, oid: u64) -> Result<HlOrderAck, ExecutionError>;
+
+    fn hl_ioc_cache_hits(&self) -> u64 {
+        0
+    }
+
+    fn is_bn_trade_ws_healthy(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -327,5 +335,13 @@ impl<T: ExecutionClient + ?Sized> ExecutionClient for std::sync::Arc<T> {
 
     async fn query_hl_order(&self, oid: u64) -> Result<HlOrderAck, ExecutionError> {
         (**self).query_hl_order(oid).await
+    }
+
+    fn hl_ioc_cache_hits(&self) -> u64 {
+        (**self).hl_ioc_cache_hits()
+    }
+
+    fn is_bn_trade_ws_healthy(&self) -> bool {
+        (**self).is_bn_trade_ws_healthy()
     }
 }
