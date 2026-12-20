@@ -67,6 +67,11 @@ fn base_config() -> StrategyConfig {
         jump_cooldown_ms: 0,
         reprice_threshold_ticks: 1,
         min_exit_profit_bps: Decimal::ZERO,
+        hl_extreme_jump_bps: dec!(5.0),
+        min_hl_depth_multiplier: dec!(1.0),
+        max_entry_spread_dev_bps: dec!(35.0),
+        graceful_exit_window_secs: 600,
+        block_weekends_utc: false,
     }
 }
 
@@ -1418,6 +1423,196 @@ async fn test_bn_in_place_modify_gtx_expired_and_noop_and_liquidation_halt() -> 
         }))
         .await?;
     assert_eq!(engine.state(), StrategyState::Halted);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_flash_wick_depth_and_anomaly_guards_block_phantom_entry() -> anyhow::Result<()> {
+    let make_cfg = || {
+        let mut cfg = base_config();
+        cfg.adaptive_baseline = true;
+        cfg.adaptive_entry_delta_bps = dec!(9.5);
+        cfg.adaptive_exit_delta_bps = dec!(0.0);
+        cfg.order_chunk_qty = dec!(1.0);
+        cfg.max_position_qty = dec!(1.0);
+        cfg.hl_extreme_jump_bps = dec!(5.0);
+        cfg.min_hl_depth_multiplier = dec!(1.0);
+        cfg.max_entry_spread_dev_bps = dec!(35.0);
+        cfg
+    };
+
+    // Subcase 1: HL flash wick (-87 bps in 200ms) must block phantom entry
+    {
+        let dir = std::env::temp_dir().join(format!("arb_mt_wick_{}", uuid::Uuid::new_v4()));
+        let wal = WalManager::new(&dir)?;
+        let exec = Arc::new(DryRunExecutor::new());
+        let mut engine = MakerTakerEngine::new(make_cfg(), base_risk(), wal, exec.clone());
+        engine.set_all_feeds_healthy(true);
+        let t0 = unix_now_ns();
+        push_quotes(&mut engine, &exec, dec!(141.22), dec!(141.23), dec!(141.36), dec!(141.37), t0).await?;
+        assert!(engine.active_bn_order().is_none());
+        push_quotes(
+            &mut engine,
+            &exec,
+            dec!(139.99),
+            dec!(140.00),
+            dec!(141.07),
+            dec!(141.08),
+            t0 + 200_000_000,
+        )
+        .await?;
+        assert!(engine.active_bn_order().is_none(), "HL flash wick must block entry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Subcase 2: Thin HL L1 depth blocks entry until ask_qty >= order_chunk_qty * multiplier
+    {
+        let dir = std::env::temp_dir().join(format!("arb_mt_depth_{}", uuid::Uuid::new_v4()));
+        let wal = WalManager::new(&dir)?;
+        let exec = Arc::new(DryRunExecutor::new());
+        let mut engine = MakerTakerEngine::new(make_cfg(), base_risk(), wal, exec.clone());
+        engine.set_all_feeds_healthy(true);
+        let t0 = unix_now_ns();
+        push_quotes(&mut engine, &exec, dec!(141.22), dec!(141.23), dec!(141.36), dec!(141.37), t0).await?;
+        let t1 = t0 + 2_000_000_000;
+        let q_hl_thin = make_quote(
+            VenueId::Hyperliquid,
+            "xyz:SKHY",
+            dec!(141.22),
+            dec!(10.0),
+            dec!(141.23),
+            dec!(0.5),
+            t1,
+        );
+        let q_bn = make_quote(
+            VenueId::BinanceFutures,
+            "SKHYUSDT",
+            dec!(141.52),
+            dec!(10.0),
+            dec!(141.53),
+            dec!(10.0),
+            t1,
+        );
+        exec.update_quote(q_hl_thin.clone());
+        exec.update_quote(q_bn.clone());
+        engine.process_event(EngineEvent::Quote(q_hl_thin)).await?;
+        engine.process_event(EngineEvent::Quote(q_bn.clone())).await?;
+        assert!(engine.active_bn_order().is_none(), "thin HL L1 depth must block entry");
+
+        let q_hl_ok = make_quote(
+            VenueId::Hyperliquid,
+            "xyz:SKHY",
+            dec!(141.22),
+            dec!(10.0),
+            dec!(141.23),
+            dec!(1.5),
+            t1 + 200_000_000,
+        );
+        exec.update_quote(q_hl_ok.clone());
+        engine.process_event(EngineEvent::Quote(q_hl_ok)).await?;
+        assert!(engine.active_bn_order().is_some(), "sufficient HL L1 depth should allow entry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Subcase 3: Basis anomaly (> 35 bps away from EMA) blocks entry even without 1.2s jump
+    {
+        let dir = std::env::temp_dir().join(format!("arb_mt_anom_{}", uuid::Uuid::new_v4()));
+        let wal = WalManager::new(&dir)?;
+        let exec = Arc::new(DryRunExecutor::new());
+        let mut engine = MakerTakerEngine::new(make_cfg(), base_risk(), wal, exec.clone());
+        engine.set_all_feeds_healthy(true);
+        let t0 = unix_now_ns();
+        push_quotes(&mut engine, &exec, dec!(141.22), dec!(141.23), dec!(141.36), dec!(141.37), t0).await?;
+        push_quotes(
+            &mut engine,
+            &exec,
+            dec!(141.22),
+            dec!(141.23),
+            dec!(141.95),
+            dec!(141.96),
+            t0 + 2_000_000_000,
+        )
+        .await?;
+        assert!(engine.active_bn_order().is_none(), "anomalous basis spike must block entry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_graceful_maker_exit_quotes_bbo_before_max_hold_taker_close() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_mt_graceful_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.max_hold_secs = 4;
+    cfg.graceful_exit_window_secs = 2;
+    cfg.min_exit_profit_bps = dec!(5.0);
+    let mut engine = MakerTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    push_quotes(&mut engine, &exec, dec!(99.99), dec!(100.00), dec!(100.28), dec!(100.30), now).await?;
+    let ord = engine.active_bn_order().expect("Entry order").clone();
+
+    engine
+        .process_event(EngineEvent::BnOrderUpdate(BnOrderUpdate {
+            symbol: "SKHYUSDT".into(),
+            client_order_id: ord.client_order_id,
+            order_id: 500,
+            side: OrderSide::Sell,
+            exec_type: "TRADE".into(),
+            order_status: "FILLED".into(),
+            last_filled_qty: dec!(0.1),
+            cum_filled_qty: dec!(0.1),
+            last_filled_px: dec!(100.29),
+            avg_price: dec!(100.29),
+            commission: Decimal::ZERO,
+            commission_asset: "USDT".into(),
+            is_maker: true,
+            reduce_only: false,
+            trade_id: 600,
+            event_time_ms: 10,
+        }))
+        .await?;
+
+    assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(-0.1));
+    assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(0.1));
+
+    // Before graceful exit window, non-reverted spread should NOT place exit quote
+    push_quotes(
+        &mut engine,
+        &exec,
+        dec!(99.99),
+        dec!(100.00),
+        dec!(100.28),
+        dec!(100.30),
+        now + 200_000_000,
+    )
+    .await?;
+    assert!(engine.active_bn_order().is_none());
+
+    // Enter final 2s graceful maker-exit window (still before 4s hard Taker close)
+    tokio::time::sleep(tokio::time::Duration::from_millis(2100)).await;
+    push_quotes(
+        &mut engine,
+        &exec,
+        dec!(99.99),
+        dec!(100.00),
+        dec!(100.28),
+        dec!(100.30),
+        unix_now_ns(),
+    )
+    .await?;
+    let exit_ord = engine
+        .active_bn_order()
+        .expect("Graceful BBO maker exit quote must be placed");
+    assert_eq!(exit_ord.side, OrderSide::Buy);
+    assert!(exit_ord.reduce_only);
+    assert_eq!(exit_ord.price, dec!(100.29));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())

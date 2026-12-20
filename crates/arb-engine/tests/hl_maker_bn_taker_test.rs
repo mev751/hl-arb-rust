@@ -67,6 +67,11 @@ fn base_config() -> StrategyConfig {
         jump_cooldown_ms: 0,
         reprice_threshold_ticks: 1,
         min_exit_profit_bps: Decimal::ZERO,
+        hl_extreme_jump_bps: dec!(5.0),
+        min_hl_depth_multiplier: dec!(1.0),
+        max_entry_spread_dev_bps: dec!(35.0),
+        graceful_exit_window_secs: 600,
+        block_weekends_utc: false,
     }
 }
 

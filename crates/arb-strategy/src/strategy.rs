@@ -66,6 +66,16 @@ pub struct StrategyConfig {
     pub reprice_threshold_ticks: u32,
     #[serde(default)]
     pub min_exit_profit_bps: Decimal,
+    #[serde(default = "default_hl_extreme_jump_bps")]
+    pub hl_extreme_jump_bps: Decimal,
+    #[serde(default = "default_min_hl_depth_multiplier")]
+    pub min_hl_depth_multiplier: Decimal,
+    #[serde(default = "default_max_entry_spread_dev_bps")]
+    pub max_entry_spread_dev_bps: Decimal,
+    #[serde(default = "default_graceful_exit_window_secs")]
+    pub graceful_exit_window_secs: u64,
+    #[serde(default)]
+    pub block_weekends_utc: bool,
 }
 
 fn default_execution_mode() -> String {
@@ -132,6 +142,22 @@ fn default_reprice_threshold_ticks() -> u32 {
     1
 }
 
+fn default_hl_extreme_jump_bps() -> Decimal {
+    Decimal::new(50, 1)
+}
+
+fn default_min_hl_depth_multiplier() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_max_entry_spread_dev_bps() -> Decimal {
+    Decimal::new(350, 1)
+}
+
+fn default_graceful_exit_window_secs() -> u64 {
+    600
+}
+
 impl Default for StrategyConfig {
     fn default() -> Self {
         Self {
@@ -168,6 +194,11 @@ impl Default for StrategyConfig {
             jump_cooldown_ms: 0,
             reprice_threshold_ticks: default_reprice_threshold_ticks(),
             min_exit_profit_bps: Decimal::ZERO,
+            hl_extreme_jump_bps: default_hl_extreme_jump_bps(),
+            min_hl_depth_multiplier: default_min_hl_depth_multiplier(),
+            max_entry_spread_dev_bps: default_max_entry_spread_dev_bps(),
+            graceful_exit_window_secs: default_graceful_exit_window_secs(),
+            block_weekends_utc: false,
         }
     }
 }
@@ -194,12 +225,20 @@ impl StrategyConfig {
         self.bn_tick_size.unwrap_or(self.hl_tick_size)
     }
 
-    /// Returns true if `wall_ms` (UTC unix timestamp in ms) falls inside any configured `[start, end)` UTC HH:MM-HH:MM blackout window.
+    /// Returns true if `wall_ms` (UTC unix timestamp in ms) falls inside any configured `[start, end)` UTC HH:MM-HH:MM blackout window
+    /// or inside the UTC weekend block window (Saturday 00:00 UTC through Sunday 22:00 UTC) when `block_weekends_utc` is enabled.
     pub fn is_in_blackout_utc_ms(&self, wall_ms: u64) -> bool {
+        let mins = (((wall_ms / 1000) % 86_400) / 60) as u32;
+        if self.block_weekends_utc {
+            // Unix epoch 1970-01-01 was Thursday (4); 0 = Sunday, 6 = Saturday
+            let day_of_week = ((wall_ms / 86_400_000) + 4) % 7;
+            if day_of_week == 6 || (day_of_week == 0 && mins < 22 * 60) {
+                return true;
+            }
+        }
         if self.blackout_windows_utc.is_empty() {
             return false;
         }
-        let mins = (((wall_ms / 1000) % 86_400) / 60) as u32;
         self.blackout_windows_utc.iter().any(|spec| {
             let Some((start, end)) = parse_hhmm_window(spec) else {
                 return false;
@@ -660,5 +699,26 @@ mod tests {
 
         cfg.blackout_windows_utc.clear();
         assert!(!cfg.is_in_blackout_utc_ms(utc_ms(9, 0, 0)));
+    }
+
+    #[test]
+    fn test_block_weekends_utc_blackout() {
+        let mut cfg = StrategyConfig {
+            block_weekends_utc: true,
+            ..Default::default()
+        };
+        // 2026-12-19 00:00:00 UTC is Saturday (epoch day 20806)
+        let sat_16_00_ms = 1_797_696_000_000u64; // 2026-12-19T16:00:00Z (Saturday)
+        let sun_20_00_ms = sat_16_00_ms + (28 * 3600) * 1000; // 2026-12-20T20:00:00Z (Sunday)
+        let sun_22_00_ms = sat_16_00_ms + (30 * 3600) * 1000; // 2026-12-20T22:00:00Z (Sunday open)
+        let mon_10_00_ms = sat_16_00_ms + (42 * 3600) * 1000; // 2026-12-21T10:00:00Z (Monday)
+
+        assert!(cfg.is_in_blackout_utc_ms(sat_16_00_ms));
+        assert!(cfg.is_in_blackout_utc_ms(sun_20_00_ms));
+        assert!(!cfg.is_in_blackout_utc_ms(sun_22_00_ms));
+        assert!(!cfg.is_in_blackout_utc_ms(mon_10_00_ms));
+
+        cfg.block_weekends_utc = false;
+        assert!(!cfg.is_in_blackout_utc_ms(sat_16_00_ms));
     }
 }

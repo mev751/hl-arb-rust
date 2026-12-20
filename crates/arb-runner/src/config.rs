@@ -99,6 +99,16 @@ pub struct StrategySettings {
     pub reprice_threshold_ticks: u32,
     #[serde(default)]
     pub min_exit_profit_bps: Decimal,
+    #[serde(default = "default_hl_extreme_jump_bps")]
+    pub hl_extreme_jump_bps: Decimal,
+    #[serde(default = "default_min_hl_depth_multiplier")]
+    pub min_hl_depth_multiplier: Decimal,
+    #[serde(default = "default_max_entry_spread_dev_bps")]
+    pub max_entry_spread_dev_bps: Decimal,
+    #[serde(default = "default_graceful_exit_window_secs")]
+    pub graceful_exit_window_secs: u64,
+    #[serde(default)]
+    pub block_weekends_utc: bool,
 }
 
 fn default_execution_mode() -> String {
@@ -165,6 +175,22 @@ fn default_reprice_threshold_ticks() -> u32 {
     1
 }
 
+fn default_hl_extreme_jump_bps() -> Decimal {
+    Decimal::new(50, 1)
+}
+
+fn default_min_hl_depth_multiplier() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_max_entry_spread_dev_bps() -> Decimal {
+    Decimal::new(350, 1)
+}
+
+fn default_graceful_exit_window_secs() -> u64 {
+    600
+}
+
 impl StrategySettings {
     pub fn to_strategy_config(&self) -> StrategyConfig {
         StrategyConfig {
@@ -201,6 +227,11 @@ impl StrategySettings {
             jump_cooldown_ms: self.jump_cooldown_ms,
             reprice_threshold_ticks: self.reprice_threshold_ticks,
             min_exit_profit_bps: self.min_exit_profit_bps,
+            hl_extreme_jump_bps: self.hl_extreme_jump_bps,
+            min_hl_depth_multiplier: self.min_hl_depth_multiplier,
+            max_entry_spread_dev_bps: self.max_entry_spread_dev_bps,
+            graceful_exit_window_secs: self.graceful_exit_window_secs,
+            block_weekends_utc: self.block_weekends_utc,
         }
     }
 }

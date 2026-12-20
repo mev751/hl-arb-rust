@@ -136,11 +136,14 @@ pub struct MakerTakerEngine<E: ExecutionClient + ?Sized> {
     // Extreme 1s price jump guard (NO L1 OBI cancel)
     bn_mid_hist: VecDeque<(u64, Decimal)>,
     last_hist_event_ms: u64,
+    hl_mid_hist: VecDeque<(u64, Decimal)>,
+    last_hl_hist_event_ms: u64,
 
     // Round PnL accounting & hold timer
     round: RoundAccumulator,
     first_open_wall_ms: Option<u64>,
     in_blackout: bool,
+    in_graceful_exit: bool,
     jump_pause_until_ms: u64,
 
     // Read-only live viewer telemetry hub
@@ -176,9 +179,12 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             latest_mid_basis_bps: Decimal::ZERO,
             bn_mid_hist: VecDeque::new(),
             last_hist_event_ms: 0,
+            hl_mid_hist: VecDeque::new(),
+            last_hl_hist_event_ms: 0,
             round: RoundAccumulator::default(),
             first_open_wall_ms: None,
             in_blackout: false,
+            in_graceful_exit: false,
             jump_pause_until_ms: 0,
             telemetry: None,
             last_telemetry_ms: 0,
@@ -471,8 +477,8 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             _ => return Ok(()),
         };
 
-        // Update 2h rolling EMA basis & 1.2s momentum window
-        let mom = self.update_basis_and_momentum(event_ms, &hl, &bn);
+        // Update rolling EMA basis & 1.2s momentum windows (BN + HL)
+        let (mom, hl_mom) = self.update_basis_and_momentum(event_ms, &hl, &bn);
         let in_blackout = self.check_blackout_transition(event_ms);
 
         // If halted or feeds unhealthy/stale, pull resting order and stop quoting
@@ -548,8 +554,79 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             }
         }
 
+        // Hyperliquid 1.2s flash-wick & spread-anomaly guard for active entry quotes
+        if self
+            .active_bn_order
+            .as_ref()
+            .map(|o| o.is_entry)
+            .unwrap_or(false)
+        {
+            if let Some(hl_trig) = self.hl_has_extreme_jump(hl_mom) {
+                self.jump_pause_until_ms = wall_ms.saturating_add(self.config.jump_cooldown_ms);
+                warn!(
+                    hl_mom_1s_bps = %hl_trig,
+                    limit_bps = %self.config.hl_extreme_jump_bps,
+                    jump_cooldown_ms = self.config.jump_cooldown_ms,
+                    "Extreme 1.2s HL flash-wick impulse detected; pulling BN Maker entry order"
+                );
+                if let Some(ref hub) = self.telemetry {
+                    hub.inc_extreme_jump();
+                    hub.push_event(
+                        "WARN",
+                        "HL_EXTREME_JUMP",
+                        "ENGINE",
+                        format!("Pulling BN entry due to HL 1.2s impulse {} bps", hl_trig),
+                    );
+                }
+                self.cancel_active_bn_order("hl_extreme_price_jump").await;
+                self.refresh_state();
+                self.publish_telemetry_snapshot(wall_ms, true);
+                return Ok(());
+            } else if self.is_entry_spread_anomalous() {
+                warn!(
+                    spread_bps = %self.latest_mid_basis_bps,
+                    max_dev_bps = %self.config.max_entry_spread_dev_bps,
+                    "Anomalous basis spread spike detected; pulling BN Maker entry order"
+                );
+                if let Some(ref hub) = self.telemetry {
+                    hub.push_event(
+                        "WARN",
+                        "SPREAD_ANOMALY",
+                        "ENGINE",
+                        format!(
+                            "Pulling BN entry due to anomalous basis {} bps",
+                            self.latest_mid_basis_bps
+                        ),
+                    );
+                }
+                self.cancel_active_bn_order("spread_anomaly").await;
+                self.refresh_state();
+                self.publish_telemetry_snapshot(wall_ms, true);
+                return Ok(());
+            }
+        }
+
+        let in_graceful_exit = self.is_in_graceful_exit(wall_ms);
+        if in_graceful_exit && !self.in_graceful_exit {
+            warn!(
+                max_hold_secs = self.config.max_hold_secs,
+                graceful_window_secs = self.config.graceful_exit_window_secs,
+                "Entered graceful BBO maker-exit window before max_hold_secs; relaxing profit floor to quote BN GTX BBO"
+            );
+            if let Some(ref hub) = self.telemetry {
+                hub.push_event(
+                    "WARN",
+                    "GRACEFUL_EXIT",
+                    "ENGINE",
+                    "Entered graceful BBO maker-exit window",
+                );
+            }
+        }
+        self.in_graceful_exit = in_graceful_exit;
+
         let prev_state = self.snapshot.state;
-        let desired = self.compute_desired_quote(&hl, &bn, mom, in_blackout, wall_ms);
+        let desired =
+            self.compute_desired_quote(&hl, &bn, mom, hl_mom, in_blackout, in_graceful_exit, wall_ms);
         self.reconcile_bn_order(desired, wall_ms).await?;
         self.update_pre_signed_hl_ioc(&hl).await;
         self.refresh_state();
@@ -569,12 +646,62 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && now_wall_ms.saturating_sub(self.feeds.bn_last_quote_wall_ms) <= stale
     }
 
+    fn update_mid_window(
+        hist: &mut VecDeque<(u64, Decimal)>,
+        last_ms: &mut u64,
+        event_ms: u64,
+        mid: Decimal,
+    ) -> MomentumWindow {
+        if event_ms >= *last_ms + 50 || hist.is_empty() {
+            hist.push_back((event_ms, mid));
+            *last_ms = event_ms;
+            while hist.len() > 1 {
+                if let Some(&(old_ts, _)) = hist.front() {
+                    if event_ms.saturating_sub(old_ts) > 1200 {
+                        hist.pop_front();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        if mid > Decimal::ZERO && !hist.is_empty() {
+            let mut min_mid = mid;
+            let mut max_mid = mid;
+            for &(_, m) in hist.iter() {
+                if m < min_mid {
+                    min_mid = m;
+                }
+                if m > max_mid {
+                    max_mid = m;
+                }
+            }
+            let down_impulse_bps = if max_mid > Decimal::ZERO {
+                ((mid - max_mid) / max_mid) * dec!(10_000)
+            } else {
+                Decimal::ZERO
+            };
+            let up_impulse_bps = if min_mid > Decimal::ZERO {
+                ((mid - min_mid) / min_mid) * dec!(10_000)
+            } else {
+                Decimal::ZERO
+            };
+            return MomentumWindow {
+                down_impulse_bps,
+                up_impulse_bps,
+            };
+        }
+        MomentumWindow::default()
+    }
+
     fn update_basis_and_momentum(
         &mut self,
         event_ms: u64,
         hl: &L1Quote,
         bn: &L1Quote,
-    ) -> MomentumWindow {
+    ) -> (MomentumWindow, MomentumWindow) {
+        let mut bn_mom = MomentumWindow::default();
+        let mut hl_mom = MomentumWindow::default();
         if let (Some(hl_mid), Some(bn_mid)) = (hl.mid_price(), bn.mid_price()) {
             if let Some(mid_basis) = compute_mid_basis_bps(bn_mid, hl_mid) {
                 self.latest_mid_basis_bps = mid_basis;
@@ -586,7 +713,8 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                         }
                         Some(prev) => {
                             if event_ms >= self.last_ema_event_ms + 1000 {
-                                let dt_s = ((event_ms - self.last_ema_event_ms) as f64 / 1000.0).min(60.0);
+                                let dt_s =
+                                    ((event_ms - self.last_ema_event_ms) as f64 / 1000.0).min(60.0);
                                 let tau = (self.config.ema_tau_secs.max(1)) as f64;
                                 let alpha = 1.0 - (-dt_s / tau).exp();
                                 self.ema_basis_bps = Some(prev + alpha * (mb_f - prev));
@@ -596,49 +724,72 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
                     }
                 }
             }
-
-            if event_ms >= self.last_hist_event_ms + 50 || self.bn_mid_hist.is_empty() {
-                self.bn_mid_hist.push_back((event_ms, bn_mid));
-                self.last_hist_event_ms = event_ms;
-                while self.bn_mid_hist.len() > 1 {
-                    if let Some(&(old_ts, _)) = self.bn_mid_hist.front() {
-                        if event_ms.saturating_sub(old_ts) > 1200 {
-                            self.bn_mid_hist.pop_front();
-                            continue;
-                        }
-                    }
-                    break;
-                }
-            }
-
-            if bn_mid > Decimal::ZERO && !self.bn_mid_hist.is_empty() {
-                let mut min_mid = bn_mid;
-                let mut max_mid = bn_mid;
-                for &(_, m) in &self.bn_mid_hist {
-                    if m < min_mid {
-                        min_mid = m;
-                    }
-                    if m > max_mid {
-                        max_mid = m;
-                    }
-                }
-                let down_impulse_bps = if max_mid > Decimal::ZERO {
-                    ((bn_mid - max_mid) / max_mid) * dec!(10_000)
-                } else {
-                    Decimal::ZERO
-                };
-                let up_impulse_bps = if min_mid > Decimal::ZERO {
-                    ((bn_mid - min_mid) / min_mid) * dec!(10_000)
-                } else {
-                    Decimal::ZERO
-                };
-                return MomentumWindow {
-                    down_impulse_bps,
-                    up_impulse_bps,
-                };
-            }
+            bn_mom = Self::update_mid_window(
+                &mut self.bn_mid_hist,
+                &mut self.last_hist_event_ms,
+                event_ms,
+                bn_mid,
+            );
+            hl_mom = Self::update_mid_window(
+                &mut self.hl_mid_hist,
+                &mut self.last_hl_hist_event_ms,
+                event_ms,
+                hl_mid,
+            );
         }
-        MomentumWindow::default()
+        (bn_mom, hl_mom)
+    }
+
+    fn hl_has_extreme_jump(&self, hl_mom: MomentumWindow) -> Option<Decimal> {
+        if self.config.hl_extreme_jump_bps <= Decimal::ZERO {
+            return None;
+        }
+        if hl_mom.down_impulse_bps < -self.config.hl_extreme_jump_bps {
+            return Some(hl_mom.down_impulse_bps);
+        }
+        if hl_mom.up_impulse_bps > self.config.hl_extreme_jump_bps {
+            return Some(hl_mom.up_impulse_bps);
+        }
+        None
+    }
+
+    fn is_entry_spread_anomalous(&self) -> bool {
+        if self.config.max_entry_spread_dev_bps <= Decimal::ZERO {
+            return false;
+        }
+        if self.config.adaptive_baseline {
+            if let Some(ema_dec) = self.ema_basis_bps.and_then(|e| Decimal::try_from(e).ok()) {
+                return (self.latest_mid_basis_bps - ema_dec).abs()
+                    > self.config.max_entry_spread_dev_bps;
+            }
+        } else {
+            let over_m1 = self.latest_mid_basis_bps - self.config.entry_spread_bps;
+            let under_m2 = self.config.reverse_entry_spread_bps - self.latest_mid_basis_bps;
+            return over_m1 > self.config.max_entry_spread_dev_bps
+                || under_m2 > self.config.max_entry_spread_dev_bps;
+        }
+        false
+    }
+
+    fn is_in_graceful_exit(&self, wall_ms: u64) -> bool {
+        if self.config.max_hold_secs == 0 || self.config.graceful_exit_window_secs == 0 {
+            return false;
+        }
+        let Some(opened_at) = self.first_open_wall_ms else {
+            return false;
+        };
+        if self.snapshot.pos_hl.net_qty.is_zero() && self.snapshot.pos_bn.net_qty.is_zero() {
+            return false;
+        }
+        let window = self
+            .config
+            .graceful_exit_window_secs
+            .min(self.config.max_hold_secs / 2);
+        if window == 0 {
+            return false;
+        }
+        let elapsed_secs = wall_ms.saturating_sub(opened_at) / 1000;
+        elapsed_secs >= self.config.max_hold_secs.saturating_sub(window)
     }
 
     fn effective_mode1_thresholds(&self) -> (Decimal, Decimal) {
@@ -677,12 +828,15 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         quantize_qty(raw_qty, self.config.hl_step_size)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_desired_quote(
         &self,
         hl: &L1Quote,
         bn: &L1Quote,
         mom: MomentumWindow,
+        hl_mom: MomentumWindow,
         in_blackout: bool,
+        in_graceful_exit: bool,
         wall_ms: u64,
     ) -> Option<DesiredQuote> {
         let tick = self.config.effective_bn_tick_size();
@@ -701,31 +855,53 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
             && mom.down_impulse_bps >= -self.config.extreme_jump_bps
         {
-            let (_, mut eff_exit_bps) = self.effective_mode1_thresholds();
-            if self.config.min_exit_profit_bps > Decimal::ZERO {
-                if let Some(entry_bps) = self.actual_entry_basis_bps() {
-                    let profit_cap_bps =
-                        entry_bps - self.config.roundtrip_fees_bps - self.config.min_exit_profit_bps;
-                    eff_exit_bps = eff_exit_bps.min(profit_cap_bps);
+            if in_graceful_exit {
+                let q_buy = bn.ask_price - tick;
+                if q_buy > Decimal::ZERO {
+                    let base_chunk =
+                        self.compute_chunk_qty(hl.bid_price).max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
+                    if exit_qty > Decimal::ZERO {
+                        return Some(DesiredQuote {
+                            side: OrderSide::Buy,
+                            price: q_buy,
+                            qty: exit_qty,
+                            is_entry: false,
+                            reduce_only: true,
+                        });
+                    }
                 }
-            }
-            let target_buy = quantize_price(
-                hl.bid_price * (Decimal::ONE + eff_exit_bps / bps_denom),
-                tick,
-                false,
-            );
-            let q_buy = target_buy.min(bn.ask_price - tick);
-            if q_buy > Decimal::ZERO && q_buy >= bn.bid_price - max_dist {
-                let base_chunk = self.compute_chunk_qty(hl.bid_price).max(self.config.hl_step_size);
-                let exit_qty = quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
-                if exit_qty > Decimal::ZERO {
-                    return Some(DesiredQuote {
-                        side: OrderSide::Buy,
-                        price: q_buy,
-                        qty: exit_qty,
-                        is_entry: false,
-                        reduce_only: true,
-                    });
+            } else {
+                let (_, mut eff_exit_bps) = self.effective_mode1_thresholds();
+                if self.config.min_exit_profit_bps > Decimal::ZERO {
+                    if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                        let profit_cap_bps = entry_bps
+                            - self.config.roundtrip_fees_bps
+                            - self.config.min_exit_profit_bps;
+                        eff_exit_bps = eff_exit_bps.min(profit_cap_bps);
+                    }
+                }
+                let target_buy = quantize_price(
+                    hl.bid_price * (Decimal::ONE + eff_exit_bps / bps_denom),
+                    tick,
+                    false,
+                );
+                let q_buy = target_buy.min(bn.ask_price - tick);
+                if q_buy > Decimal::ZERO && q_buy >= bn.bid_price - max_dist {
+                    let base_chunk =
+                        self.compute_chunk_qty(hl.bid_price).max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
+                    if exit_qty > Decimal::ZERO {
+                        return Some(DesiredQuote {
+                            side: OrderSide::Buy,
+                            price: q_buy,
+                            qty: exit_qty,
+                            is_entry: false,
+                            reduce_only: true,
+                        });
+                    }
                 }
             }
         }
@@ -735,31 +911,53 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             && (pos_bn.abs() >= self.config.hl_step_size || !pos_hl.is_zero())
             && mom.up_impulse_bps <= self.config.extreme_jump_bps
         {
-            let (_, mut eff_rev_exit_bps) = self.effective_mode2_thresholds();
-            if self.config.min_exit_profit_bps > Decimal::ZERO {
-                if let Some(entry_bps) = self.actual_entry_basis_bps() {
-                    let profit_floor_bps =
-                        entry_bps + self.config.roundtrip_fees_bps + self.config.min_exit_profit_bps;
-                    eff_rev_exit_bps = eff_rev_exit_bps.max(profit_floor_bps);
+            if in_graceful_exit {
+                let q_sell = bn.bid_price + tick;
+                if q_sell > Decimal::ZERO {
+                    let base_chunk =
+                        self.compute_chunk_qty(hl.ask_price).max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
+                    if exit_qty > Decimal::ZERO {
+                        return Some(DesiredQuote {
+                            side: OrderSide::Sell,
+                            price: q_sell,
+                            qty: exit_qty,
+                            is_entry: false,
+                            reduce_only: true,
+                        });
+                    }
                 }
-            }
-            let target_sell = quantize_price(
-                hl.ask_price * (Decimal::ONE + eff_rev_exit_bps / bps_denom),
-                tick,
-                true,
-            );
-            let q_sell = target_sell.max(bn.bid_price + tick);
-            if q_sell > Decimal::ZERO && q_sell <= bn.ask_price + max_dist {
-                let base_chunk = self.compute_chunk_qty(hl.ask_price).max(self.config.hl_step_size);
-                let exit_qty = quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
-                if exit_qty > Decimal::ZERO {
-                    return Some(DesiredQuote {
-                        side: OrderSide::Sell,
-                        price: q_sell,
-                        qty: exit_qty,
-                        is_entry: false,
-                        reduce_only: true,
-                    });
+            } else {
+                let (_, mut eff_rev_exit_bps) = self.effective_mode2_thresholds();
+                if self.config.min_exit_profit_bps > Decimal::ZERO {
+                    if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                        let profit_floor_bps = entry_bps
+                            + self.config.roundtrip_fees_bps
+                            + self.config.min_exit_profit_bps;
+                        eff_rev_exit_bps = eff_rev_exit_bps.max(profit_floor_bps);
+                    }
+                }
+                let target_sell = quantize_price(
+                    hl.ask_price * (Decimal::ONE + eff_rev_exit_bps / bps_denom),
+                    tick,
+                    true,
+                );
+                let q_sell = target_sell.max(bn.bid_price + tick);
+                if q_sell > Decimal::ZERO && q_sell <= bn.ask_price + max_dist {
+                    let base_chunk =
+                        self.compute_chunk_qty(hl.ask_price).max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_bn.abs()), self.config.bn_step_size);
+                    if exit_qty > Decimal::ZERO {
+                        return Some(DesiredQuote {
+                            side: OrderSide::Sell,
+                            price: q_sell,
+                            qty: exit_qty,
+                            is_entry: false,
+                            reduce_only: true,
+                        });
+                    }
                 }
             }
         }
@@ -772,6 +970,9 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         }
         let is_flat = pos_bn.is_zero() && pos_hl.is_zero();
         if !is_flat {
+            return None;
+        }
+        if self.hl_has_extreme_jump(hl_mom).is_some() || self.is_entry_spread_anomalous() {
             return None;
         }
 
@@ -790,8 +991,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         // 2A: Mode 1 Entry: Short BN (Sell GTX, reduce_only = false)
         if allow_mode1 {
             let entry_qty = self.compute_chunk_qty(hl.ask_price);
+            let hl_depth_ok = self.config.min_hl_depth_multiplier <= Decimal::ZERO
+                || hl.ask_qty >= entry_qty * self.config.min_hl_depth_multiplier;
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
+                && hl_depth_ok
                 && mom.up_impulse_bps <= self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
@@ -817,8 +1021,11 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
         // 2B: Mode 2 Entry: Long BN (Buy GTX, reduce_only = false)
         if allow_mode2 && self.config.enable_reverse_arb {
             let entry_qty = self.compute_chunk_qty(hl.bid_price);
+            let hl_depth_ok = self.config.min_hl_depth_multiplier <= Decimal::ZERO
+                || hl.bid_qty >= entry_qty * self.config.min_hl_depth_multiplier;
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
+                && hl_depth_ok
                 && mom.down_impulse_bps >= -self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
@@ -2087,6 +2294,17 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             max_hold_secs = self.config.max_hold_secs,
             "Max hold duration exceeded; executing Taker emergency close"
         );
+        if let Some(ref hub) = self.telemetry {
+            hub.push_event(
+                "WARN",
+                "MAX_HOLD_CLOSE",
+                "ENGINE",
+                format!(
+                    "Max hold {}s exceeded; executing Taker emergency close",
+                    elapsed_secs
+                ),
+            );
+        }
         self.cancel_active_bn_order("max_hold_close").await;
         let _ = self
             .executor
@@ -2150,6 +2368,7 @@ impl<E: ExecutionClient + ?Sized> MakerTakerEngine<E> {
             return Ok(());
         }
         self.first_open_wall_ms = None;
+        self.in_graceful_exit = false;
         if !self.round.active {
             return Ok(());
         }
