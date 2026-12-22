@@ -1637,21 +1637,7 @@ impl ExecutionClient for LiveExecutor {
 
         let clean_symbol = symbol.to_uppercase();
         let qty_str = self.format_bn_qty(&clean_symbol, qty);
-
-        // Build query string in sorted deterministic order
-        let query_string = if reduce_only {
-            format!(
-                "newClientOrderId={}&newOrderRespType=RESULT&quantity={}&recvWindow=5000&reduceOnly=true&side={}&symbol={}&timestamp={}&type=MARKET",
-                client_order_id, qty_str, side_str, clean_symbol, timestamp
-            )
-        } else {
-            format!(
-                "newClientOrderId={}&newOrderRespType=RESULT&quantity={}&recvWindow=5000&side={}&symbol={}&timestamp={}&type=MARKET",
-                client_order_id, qty_str, side_str, clean_symbol, timestamp
-            )
-        };
-
-        let url = self.bn_signed_url("/fapi/v1/order", &query_string)?;
+        let t0 = std::time::Instant::now();
 
         debug!(
             symbol = symbol,
@@ -1662,32 +1648,97 @@ impl ExecutionClient for LiveExecutor {
             "Posting market order to Binance USD-M"
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("X-MBX-APIKEY", &self.config.bn_api_key)
-            .send()
-            .await
-            .map_err(|e| ExecutionError::Network(format!("Binance network error: {}", e)))?;
+        let mut ws_resp: Option<serde_json::Value> = None;
+        let bn_ws_opt = self.bn_trade_ws.read().clone();
+        if let Some(ws) = bn_ws_opt {
+            if ws.is_healthy() {
+                let mut params = BTreeMap::new();
+                params.insert("symbol".into(), serde_json::Value::String(clean_symbol.clone()));
+                params.insert("side".into(), serde_json::Value::String(side_str.to_string()));
+                params.insert("type".into(), serde_json::Value::String("MARKET".to_string()));
+                params.insert("quantity".into(), serde_json::Value::String(qty_str.clone()));
+                params.insert(
+                    "newClientOrderId".into(),
+                    serde_json::Value::String(client_order_id.to_string()),
+                );
+                params.insert(
+                    "newOrderRespType".into(),
+                    serde_json::Value::String("RESULT".to_string()),
+                );
+                params.insert("recvWindow".into(), serde_json::Value::from(5000u64));
+                if reduce_only {
+                    params.insert("reduceOnly".into(), serde_json::Value::String("true".to_string()));
+                }
+                sign_bn_ws_params(
+                    &self.config.bn_api_key,
+                    &self.config.bn_api_secret,
+                    &mut params,
+                    timestamp,
+                )?;
 
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| ExecutionError::Network(format!("Read Binance response body failed: {}", e)))?;
-
-        if !status.is_success() {
-            return Err(Self::parse_bn_error(status, &body));
+                match ws.request("order.place", params, 5000).await {
+                    Ok(result) => {
+                        ws_resp = Some(result);
+                    }
+                    Err(ExecutionError::Network(err)) => {
+                        warn!(
+                            error = %err,
+                            "Binance WS API market order.place failed before delivery; falling back to REST"
+                        );
+                    }
+                    Err(other) => {
+                        return Err(other);
+                    }
+                }
+            }
         }
 
-        let resp_json: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| ExecutionError::Other(format!("Parse Binance json failed: {}, body: {}", e, body)))?;
+        let (resp_json, transport) = if let Some(result) = ws_resp {
+            (result, "ws-fapi")
+        } else {
+            // Build query string in sorted deterministic order
+            let query_string = if reduce_only {
+                format!(
+                    "newClientOrderId={}&newOrderRespType=RESULT&quantity={}&recvWindow=5000&reduceOnly=true&side={}&symbol={}&timestamp={}&type=MARKET",
+                    client_order_id, qty_str, side_str, clean_symbol, timestamp
+                )
+            } else {
+                format!(
+                    "newClientOrderId={}&newOrderRespType=RESULT&quantity={}&recvWindow=5000&side={}&symbol={}&timestamp={}&type=MARKET",
+                    client_order_id, qty_str, side_str, clean_symbol, timestamp
+                )
+            };
+
+            let url = self.bn_signed_url("/fapi/v1/order", &query_string)?;
+
+            let resp = self
+                .http
+                .post(&url)
+                .header("X-MBX-APIKEY", &self.config.bn_api_key)
+                .send()
+                .await
+                .map_err(|e| ExecutionError::Network(format!("Binance network error: {}", e)))?;
+
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| ExecutionError::Network(format!("Read Binance response body failed: {}", e)))?;
+
+            if !status.is_success() {
+                return Err(Self::parse_bn_error(status, &body));
+            }
+
+            let parsed: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|e| ExecutionError::Other(format!("Parse Binance json failed: {}, body: {}", e, body)))?;
+            (parsed, "rest")
+        };
 
         let order_status = resp_json.get("status").and_then(|s| s.as_str()).unwrap_or("");
         if order_status != "FILLED" && order_status != "NEW" && order_status != "PARTIALLY_FILLED" {
             return Err(ExecutionError::Rejected(format!(
-                "Binance unexpected order status: {}, body: {}",
-                order_status, body
+                "Binance unexpected order status: {}, resp: {}",
+                order_status, resp_json
             )));
         }
 
@@ -1741,6 +1792,8 @@ impl ExecutionClient for LiveExecutor {
             qty = %executed_qty,
             avg_price = %final_avg_price,
             order_id = order_id,
+            transport = transport,
+            rtt_ms = t0.elapsed().as_millis() as u64,
             "Binance LIVE market hedge filled!"
         );
 

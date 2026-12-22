@@ -785,3 +785,378 @@ async fn test_hl_maker_bn_taker_blackout_window_blocks_entry_but_allows_exit() -
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_hl_maker_profit_floor_blocks_loss_making_ema_exit() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_floor_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.adaptive_baseline = true;
+    cfg.ema_tau_secs = 5;
+    cfg.adaptive_entry_delta_bps = dec!(14.0);
+    cfg.adaptive_exit_delta_bps = Decimal::ZERO;
+    cfg.adaptive_reverse_entry_delta_bps = dec!(14.0);
+    cfg.adaptive_reverse_exit_delta_bps = Decimal::ZERO;
+    cfg.roundtrip_fees_bps = dec!(8.6);
+    cfg.min_exit_profit_bps = dec!(2.0);
+    cfg.max_quote_dist_ticks = 200;
+    cfg.max_entry_spread_dev_bps = Decimal::ZERO;
+    cfg.extreme_jump_bps = dec!(100.0);
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // Seed EMA at ~0.0 bps; passive Mode 1 Buy rests @ floor(33.700/1.0014, 0.001) = 33.652
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.700), dec!(33.720), now).await?;
+    let ord = engine.active_hl_order().expect("Mode 1 Entry Buy should rest").clone();
+    assert_eq!(ord.side, OrderSide::Buy);
+    assert_eq!(ord.price, dec!(33.652));
+
+    exec.apply_hl_order_fill_state("xyz:SOXL", ord.oid, OrderSide::Buy, dec!(0.3), true);
+    engine
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            tid: 8001,
+            side: OrderSide::Buy,
+            price: ord.price,
+            qty: dec!(0.3),
+            fee: dec!(0.00029),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1001,
+        }))
+        .await?;
+    assert_eq!(engine.snapshot().pos_hl.net_qty, dec!(0.3));
+    assert_eq!(engine.snapshot().pos_bn.net_qty, dec!(-0.3));
+
+    // Drift EMA up toward ~11.9 bps over several 2s steps (tau=5s)
+    // Without profit floor, exit at EMA (~10 bps) would quote ~33.726 (net loss!).
+    // With entry_bps = (33.750 - 33.702)/33.702 * 10000 = 14.242 bps,
+    // profit_cap_bps = 14.242 - 8.6 - 2.0 = 3.642 bps => sell >= ceil(33.760/1.0003642, 0.001) = 33.748
+    for step in 1..=6u64 {
+        push_quotes(
+            &mut engine,
+            &exec,
+            dec!(33.700),
+            dec!(33.720),
+            dec!(33.740),
+            dec!(33.760),
+            now + step * 2_000_000_000,
+        )
+        .await?;
+    }
+
+    assert!(engine.ema_basis_bps().unwrap_or(0.0) > 8.0, "EMA should have drifted upward");
+    let exit_ord = engine.active_hl_order().expect("Exit Sell should rest").clone();
+    assert_eq!(exit_ord.side, OrderSide::Sell);
+    assert!(exit_ord.reduce_only);
+    assert!(
+        exit_ord.price >= dec!(33.747),
+        "Expected clamped profitable exit >= 33.747, got {}",
+        exit_ord.price
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_jump_cooldown_and_asymmetric_reprice_deadband() -> anyhow::Result<()> {
+    // Part A: asymmetric reprice deadband
+    let temp_dir_a = std::env::temp_dir().join(format!("arb_hlmk_deadband_{}", uuid::Uuid::new_v4()));
+    let wal_a = WalManager::new(&temp_dir_a)?;
+    let exec_a = Arc::new(DryRunExecutor::new());
+    let mut cfg_a = base_config();
+    cfg_a.reprice_threshold_ticks = 4;
+    cfg_a.reprice_cooldown_ms = 0;
+    cfg_a.extreme_jump_bps = dec!(100.0);
+    cfg_a.jump_cooldown_ms = 0;
+    let mut engine_a = HlMakerBnTakerEngine::new(cfg_a, base_risk(), wal_a, exec_a.clone());
+    engine_a.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // Buy rests @ floor(33.800/1.0025, 0.001) = 33.715
+    push_quotes(&mut engine_a, &exec_a, dec!(33.700), dec!(33.730), dec!(33.800), dec!(33.820), now).await?;
+    let ord = engine_a.active_hl_order().expect("Entry Buy should rest").clone();
+    assert_eq!(ord.price, dec!(33.715));
+
+    // Aggressive move UP by +2 ticks (33.717 < 4 ticks) -> must keep resting order
+    push_quotes(
+        &mut engine_a,
+        &exec_a,
+        dec!(33.700),
+        dec!(33.730),
+        dec!(33.802),
+        dec!(33.822),
+        now + 200_000_000,
+    )
+    .await?;
+    assert!(matches!(
+        engine_a.active_hl_order().map(|o| (o.price, o.phase)),
+        Some((p, OrderPhase::Resting)) if p == dec!(33.715)
+    ));
+
+    // Aggressive move UP by +4 ticks (33.719 >= 4 ticks) -> cancels to reprice
+    push_quotes(
+        &mut engine_a,
+        &exec_a,
+        dec!(33.700),
+        dec!(33.730),
+        dec!(33.804),
+        dec!(33.824),
+        now + 400_000_000,
+    )
+    .await?;
+    assert!(matches!(
+        engine_a.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+
+    // Confirm cancel, re-place @ 33.719
+    engine_a
+        .process_event(EngineEvent::HlOrderUpdate(HlOrderUpdate {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            side: OrderSide::Buy,
+            limit_px: ord.price,
+            orig_qty: dec!(0.3),
+            remaining_qty: dec!(0.3),
+            status: "canceled".into(),
+            status_time_ms: 1002,
+        }))
+        .await?;
+    push_quotes(
+        &mut engine_a,
+        &exec_a,
+        dec!(33.700),
+        dec!(33.730),
+        dec!(33.804),
+        dec!(33.824),
+        now + 500_000_000,
+    )
+    .await?;
+    assert_eq!(engine_a.active_hl_order().map(|o| o.price), Some(dec!(33.719)));
+
+    // Defensive move DOWN by just -1 tick (33.718) -> must cancel immediately
+    push_quotes(
+        &mut engine_a,
+        &exec_a,
+        dec!(33.700),
+        dec!(33.730),
+        dec!(33.803),
+        dec!(33.823),
+        now + 600_000_000,
+    )
+    .await?;
+    assert!(matches!(
+        engine_a.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir_a);
+
+    // Part B: jump cooldown blocks re-entry even after 1.2s rolling window clears
+    let temp_dir_b = std::env::temp_dir().join(format!("arb_hlmk_jcd_{}", uuid::Uuid::new_v4()));
+    let wal_b = WalManager::new(&temp_dir_b)?;
+    let exec_b = Arc::new(DryRunExecutor::new());
+    let mut cfg_b = base_config();
+    cfg_b.extreme_jump_bps = dec!(5.0);
+    cfg_b.jump_cooldown_ms = 2000;
+    cfg_b.reprice_cooldown_ms = 0;
+    let mut engine_b = HlMakerBnTakerEngine::new(cfg_b, base_risk(), wal_b, exec_b.clone());
+    engine_b.set_all_feeds_healthy(true);
+
+    let now_b = unix_now_ns();
+    push_quotes(&mut engine_b, &exec_b, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), now_b).await?;
+    let ord_b = engine_b.active_hl_order().expect("Entry Buy should rest").clone();
+
+    // BN drops ~11.8 bps (> 5.0 bps) -> cancels resting Buy & activates 2000ms jump_pause_until_ms
+    let q_drop = make_quote(
+        VenueId::BinanceFutures,
+        "SOXLUSDT",
+        dec!(33.760),
+        dec!(10),
+        dec!(33.780),
+        dec!(10),
+        now_b + 200_000_000,
+    );
+    exec_b.update_quote(q_drop.clone());
+    engine_b.process_event(EngineEvent::Quote(q_drop)).await?;
+    assert!(matches!(
+        engine_b.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+
+    engine_b
+        .process_event(EngineEvent::HlOrderUpdate(HlOrderUpdate {
+            coin: "xyz:SOXL".into(),
+            oid: ord_b.oid,
+            side: OrderSide::Buy,
+            limit_px: ord_b.price,
+            orig_qty: dec!(0.3),
+            remaining_qty: dec!(0.3),
+            status: "canceled".into(),
+            status_time_ms: 1003,
+        }))
+        .await?;
+
+    // Rolling 1.2s window clears at +1.5s, but wall-clock jump cooldown (2s) still blocks entry
+    push_quotes(
+        &mut engine_b,
+        &exec_b,
+        dec!(33.700),
+        dec!(33.720),
+        dec!(33.800),
+        dec!(33.820),
+        now_b + 1_600_000_000,
+    )
+    .await?;
+    assert!(engine_b.active_hl_order().is_none(), "Entry must remain paused during jump_cooldown_ms");
+
+    // Once real wall-clock cooldown expires, entry resumes
+    tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
+    push_quotes(
+        &mut engine_b,
+        &exec_b,
+        dec!(33.700),
+        dec!(33.720),
+        dec!(33.800),
+        dec!(33.820),
+        unix_now_ns(),
+    )
+    .await?;
+    assert!(engine_b.active_hl_order().is_some(), "Entry should resume after jump_cooldown_ms expires");
+
+    let _ = std::fs::remove_dir_all(&temp_dir_b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_graceful_bbo_exit_before_max_hold() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_grace_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.max_hold_secs = 2;
+    cfg.graceful_exit_window_secs = 1;
+    cfg.min_exit_profit_bps = dec!(50.0);
+    cfg.max_quote_dist_ticks = 20;
+    cfg.reprice_cooldown_ms = 0;
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.800), dec!(33.820), now).await?;
+    let ord = engine.active_hl_order().expect("Entry Buy should rest").clone();
+
+    exec.apply_hl_order_fill_state("xyz:SOXL", ord.oid, OrderSide::Buy, dec!(0.3), true);
+    engine
+        .process_event(EngineEvent::HlUserFill(HlUserFill {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            tid: 8101,
+            side: OrderSide::Buy,
+            price: ord.price,
+            qty: dec!(0.3),
+            fee: dec!(0.00029),
+            fee_token: "USDC".into(),
+            is_maker: true,
+            time_ms: 1001,
+        }))
+        .await?;
+
+    // Before graceful window, impossible profit floor pushes exit beyond max_quote_dist_ticks
+    push_quotes(
+        &mut engine,
+        &exec,
+        dec!(33.700),
+        dec!(33.720),
+        dec!(33.800),
+        dec!(33.820),
+        unix_now_ns(),
+    )
+    .await?;
+    assert!(engine.active_hl_order().is_none());
+
+    // Enter graceful exit window [1s, 2s)
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    push_quotes(
+        &mut engine,
+        &exec,
+        dec!(33.700),
+        dec!(33.720),
+        dec!(33.800),
+        dec!(33.820),
+        unix_now_ns(),
+    )
+    .await?;
+
+    let exit_ord = engine.active_hl_order().expect("Graceful BBO Exit Sell should rest");
+    assert_eq!(exit_ord.side, OrderSide::Sell);
+    assert!(exit_ord.reduce_only);
+    assert_eq!(exit_ord.price, dec!(33.701)); // hl.bid_price + tick
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hl_maker_spread_anomaly_and_bn_depth_guard() -> anyhow::Result<()> {
+    let temp_dir = std::env::temp_dir().join(format!("arb_hlmk_anom_{}", uuid::Uuid::new_v4()));
+    let wal = WalManager::new(&temp_dir)?;
+    let exec = Arc::new(DryRunExecutor::new());
+    let mut cfg = base_config();
+    cfg.min_hl_depth_multiplier = dec!(2.0); // requires BN L1 >= 0.3 * 2.0 = 0.6
+    cfg.entry_spread_bps = dec!(25.0);
+    cfg.max_entry_spread_dev_bps = dec!(35.0);
+    cfg.extreme_jump_bps = dec!(100.0);
+    let mut engine = HlMakerBnTakerEngine::new(cfg, base_risk(), wal, exec.clone());
+    engine.set_all_feeds_healthy(true);
+
+    let now = unix_now_ns();
+    // 1. Thin BN bid_qty (0.5 < 0.6) blocks Mode 1 entry
+    let q_hl = make_quote(VenueId::Hyperliquid, "xyz:SOXL", dec!(33.700), dec!(10), dec!(33.720), dec!(10), now);
+    let q_bn_thin = make_quote(VenueId::BinanceFutures, "SOXLUSDT", dec!(33.800), dec!(0.5), dec!(33.820), dec!(10), now);
+    exec.update_quote(q_hl.clone());
+    exec.update_quote(q_bn_thin.clone());
+    engine.process_event(EngineEvent::Quote(q_hl)).await?;
+    engine.process_event(EngineEvent::Quote(q_bn_thin)).await?;
+    assert!(engine.active_hl_order().is_none(), "Thin BN bid depth must block Mode 1 entry");
+
+    // 2. Sufficient BN bid_qty (0.6 >= 0.6) allows Mode 1 entry
+    let q_bn_ok = make_quote(VenueId::BinanceFutures, "SOXLUSDT", dec!(33.800), dec!(0.6), dec!(33.820), dec!(10), now + 100_000_000);
+    exec.update_quote(q_bn_ok.clone());
+    engine.process_event(EngineEvent::Quote(q_bn_ok)).await?;
+    let ord = engine.active_hl_order().expect("Entry Buy should rest when BN depth sufficient").clone();
+    assert_eq!(ord.side, OrderSide::Buy);
+
+    // 3. Basis spikes to ~+70 bps (70 - 25 = 45 > 35) -> cancels resting entry order immediately
+    let q_bn_spike = make_quote(VenueId::BinanceFutures, "SOXLUSDT", dec!(33.940), dec!(10), dec!(33.960), dec!(10), now + 200_000_000);
+    exec.update_quote(q_bn_spike.clone());
+    engine.process_event(EngineEvent::Quote(q_bn_spike)).await?;
+    assert!(matches!(
+        engine.active_hl_order().map(|o| o.phase),
+        Some(OrderPhase::Canceling { .. })
+    ));
+
+    engine
+        .process_event(EngineEvent::HlOrderUpdate(HlOrderUpdate {
+            coin: "xyz:SOXL".into(),
+            oid: ord.oid,
+            side: OrderSide::Buy,
+            limit_px: ord.price,
+            orig_qty: dec!(0.3),
+            remaining_qty: dec!(0.3),
+            status: "canceled".into(),
+            status_time_ms: 1002,
+        }))
+        .await?;
+
+    // While anomaly persists, no new entry order is placed
+    push_quotes(&mut engine, &exec, dec!(33.700), dec!(33.720), dec!(33.940), dec!(33.960), now + 300_000_000).await?;
+    assert!(engine.active_hl_order().is_none(), "Spread anomaly must block new entry orders");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}

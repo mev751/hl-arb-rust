@@ -126,11 +126,13 @@ pub struct HlMakerBnTakerEngine<E: ExecutionClient + ?Sized + 'static> {
     // Extreme 1.2s rolling-window price impulse guard on Binance mid
     bn_mid_hist: VecDeque<(u64, Decimal)>,
     last_hist_event_ms: u64,
+    jump_pause_until_ms: u64,
 
     // Round PnL accounting & hold timer
     round: RoundAccumulator,
     first_open_wall_ms: Option<u64>,
     in_blackout: bool,
+    in_graceful_exit: bool,
 }
 
 impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
@@ -166,9 +168,11 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             latest_mid_basis_bps: Decimal::ZERO,
             bn_mid_hist: VecDeque::new(),
             last_hist_event_ms: 0,
+            jump_pause_until_ms: 0,
             round: RoundAccumulator::default(),
             first_open_wall_ms: None,
             in_blackout: false,
+            in_graceful_exit: false,
         }
     }
 
@@ -443,6 +447,15 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             return Ok(());
         }
 
+        if self.config.jump_cooldown_ms > 0
+            && (mom.down_impulse_bps < -self.config.extreme_jump_bps
+                || mom.up_impulse_bps > self.config.extreme_jump_bps)
+        {
+            self.jump_pause_until_ms = self
+                .jump_pause_until_ms
+                .max(wall_ms.saturating_add(self.config.jump_cooldown_ms));
+        }
+
         // Extreme 1.2s rolling-window price impulse guard on Binance mid protects our resting HL Maker order
         if let Some(ref active) = self.active_hl_order {
             let oppose_sell =
@@ -465,10 +478,32 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                 self.refresh_state();
                 return Ok(());
             }
+            if active.is_entry && self.is_entry_spread_anomalous() {
+                warn!(
+                    spread_bps = %self.latest_mid_basis_bps,
+                    max_dev_bps = %self.config.max_entry_spread_dev_bps,
+                    "Anomalous basis spread spike detected; pulling HL Maker entry order"
+                );
+                self.spawn_cancel_active_hl_order("spread_anomaly").await;
+                self.refresh_state();
+                return Ok(());
+            }
         }
 
-        let desired = self.compute_desired_quote(&hl, &bn, mom, in_blackout);
-        self.reconcile_hl_order(desired, wall_ms).await?;
+        let in_graceful_exit = self.is_in_graceful_exit(wall_ms);
+        if in_graceful_exit && !self.in_graceful_exit {
+            warn!(
+                max_hold_secs = self.config.max_hold_secs,
+                graceful_window_secs = self.config.graceful_exit_window_secs,
+                "Entered graceful BBO maker-exit window before max_hold_secs; relaxing profit floor to quote HL ALO BBO"
+            );
+        }
+        self.in_graceful_exit = in_graceful_exit;
+
+        let desired =
+            self.compute_desired_quote(&hl, &bn, mom, in_blackout, in_graceful_exit, wall_ms);
+        self.reconcile_hl_order(desired, wall_ms, in_graceful_exit)
+            .await?;
         self.refresh_state();
         Ok(())
     }
@@ -555,6 +590,63 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         self.config.effective_mode2_thresholds(self.ema_basis_bps)
     }
 
+    fn actual_entry_basis_bps(&self) -> Option<Decimal> {
+        let entry_bn_px = if self.round.entry_bn_qty > Decimal::ZERO {
+            self.round.entry_bn_notional / self.round.entry_bn_qty
+        } else {
+            self.snapshot.pos_bn.entry_price
+        };
+        let entry_hl_px = if self.round.entry_hl_qty > Decimal::ZERO {
+            self.round.entry_hl_notional / self.round.entry_hl_qty
+        } else {
+            self.snapshot.pos_hl.entry_price
+        };
+        if entry_bn_px > Decimal::ZERO && entry_hl_px > Decimal::ZERO {
+            Some(((entry_bn_px - entry_hl_px) / entry_hl_px) * dec!(10_000))
+        } else {
+            None
+        }
+    }
+
+    fn is_entry_spread_anomalous(&self) -> bool {
+        if self.config.max_entry_spread_dev_bps <= Decimal::ZERO {
+            return false;
+        }
+        if self.config.adaptive_baseline {
+            if let Some(ema_dec) = self.ema_basis_bps.and_then(|e| Decimal::try_from(e).ok()) {
+                return (self.latest_mid_basis_bps - ema_dec).abs()
+                    > self.config.max_entry_spread_dev_bps;
+            }
+        } else {
+            let over_m1 = self.latest_mid_basis_bps - self.config.entry_spread_bps;
+            let under_m2 = self.config.reverse_entry_spread_bps - self.latest_mid_basis_bps;
+            return over_m1 > self.config.max_entry_spread_dev_bps
+                || under_m2 > self.config.max_entry_spread_dev_bps;
+        }
+        false
+    }
+
+    fn is_in_graceful_exit(&self, wall_ms: u64) -> bool {
+        if self.config.max_hold_secs == 0 || self.config.graceful_exit_window_secs == 0 {
+            return false;
+        }
+        let Some(opened_at) = self.first_open_wall_ms else {
+            return false;
+        };
+        if self.snapshot.pos_hl.net_qty.is_zero() && self.snapshot.pos_bn.net_qty.is_zero() {
+            return false;
+        }
+        let window = self
+            .config
+            .graceful_exit_window_secs
+            .min(self.config.max_hold_secs / 2);
+        if window == 0 {
+            return false;
+        }
+        let elapsed_secs = wall_ms.saturating_sub(opened_at) / 1000;
+        elapsed_secs >= self.config.max_hold_secs.saturating_sub(window)
+    }
+
     fn compute_chunk_qty(&self, ref_price: Decimal) -> Decimal {
         let raw_qty = match self.config.order_chunk_notional_usd {
             Some(notional) if notional > Decimal::ZERO && ref_price > Decimal::ZERO => {
@@ -565,12 +657,15 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         quantize_qty(raw_qty, self.config.hl_step_size)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_desired_quote(
         &self,
         hl: &L1Quote,
         bn: &L1Quote,
         mom: MomentumWindow,
         in_blackout: bool,
+        in_graceful_exit: bool,
+        wall_ms: u64,
     ) -> Option<DesiredQuote> {
         let tick = self.config.hl_tick_size;
         let max_dist = Decimal::from(self.config.max_quote_dist_ticks) * tick;
@@ -588,14 +683,14 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             && (pos_hl.abs() >= self.config.bn_step_size || !pos_bn.is_zero())
             && mom.up_impulse_bps <= self.config.extreme_jump_bps
         {
-            let (_, eff_exit_bps) = self.effective_mode1_thresholds();
-            let denom = Decimal::ONE + eff_exit_bps / bps_denom;
-            if denom > Decimal::ZERO {
-                let target_sell = quantize_price(bn.ask_price / denom, tick, true);
-                let q_sell = target_sell.max(hl.bid_price + tick);
-                if q_sell > Decimal::ZERO && q_sell <= hl.ask_price + max_dist {
-                    let base_chunk = self.compute_chunk_qty(hl.ask_price).max(self.config.hl_step_size);
-                    let exit_qty = quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
+            if in_graceful_exit {
+                let q_sell = hl.bid_price + tick;
+                if q_sell > Decimal::ZERO {
+                    let base_chunk = self
+                        .compute_chunk_qty(hl.ask_price)
+                        .max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
                     if exit_qty > Decimal::ZERO {
                         return Some(DesiredQuote {
                             side: OrderSide::Sell,
@@ -606,6 +701,39 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                         });
                     }
                 }
+            } else {
+                let (_, mut eff_exit_bps) = self.effective_mode1_thresholds();
+                if self.config.min_exit_profit_bps > Decimal::ZERO {
+                    if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                        let profit_cap_bps = entry_bps
+                            - self.config.roundtrip_fees_bps
+                            - self.config.min_exit_profit_bps;
+                        if eff_exit_bps > profit_cap_bps {
+                            eff_exit_bps = profit_cap_bps;
+                        }
+                    }
+                }
+                let denom = Decimal::ONE + eff_exit_bps / bps_denom;
+                if denom > Decimal::ZERO {
+                    let target_sell = quantize_price(bn.ask_price / denom, tick, true);
+                    let q_sell = target_sell.max(hl.bid_price + tick);
+                    if q_sell > Decimal::ZERO && q_sell <= hl.ask_price + max_dist {
+                        let base_chunk = self
+                            .compute_chunk_qty(hl.ask_price)
+                            .max(self.config.hl_step_size);
+                        let exit_qty =
+                            quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
+                        if exit_qty > Decimal::ZERO {
+                            return Some(DesiredQuote {
+                                side: OrderSide::Sell,
+                                price: q_sell,
+                                qty: exit_qty,
+                                is_entry: false,
+                                reduce_only: true,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -614,14 +742,14 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             && (pos_hl.abs() >= self.config.bn_step_size || !pos_bn.is_zero())
             && mom.down_impulse_bps >= -self.config.extreme_jump_bps
         {
-            let (_, eff_rev_exit_bps) = self.effective_mode2_thresholds();
-            let denom = Decimal::ONE + eff_rev_exit_bps / bps_denom;
-            if denom > Decimal::ZERO {
-                let target_buy = quantize_price(bn.bid_price / denom, tick, false);
-                let q_buy = target_buy.min(hl.ask_price - tick);
-                if q_buy > Decimal::ZERO && q_buy >= hl.bid_price - max_dist {
-                    let base_chunk = self.compute_chunk_qty(hl.bid_price).max(self.config.hl_step_size);
-                    let exit_qty = quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
+            if in_graceful_exit {
+                let q_buy = hl.ask_price - tick;
+                if q_buy > Decimal::ZERO {
+                    let base_chunk = self
+                        .compute_chunk_qty(hl.bid_price)
+                        .max(self.config.hl_step_size);
+                    let exit_qty =
+                        quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
                     if exit_qty > Decimal::ZERO {
                         return Some(DesiredQuote {
                             side: OrderSide::Buy,
@@ -632,13 +760,46 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                         });
                     }
                 }
+            } else {
+                let (_, mut eff_rev_exit_bps) = self.effective_mode2_thresholds();
+                if self.config.min_exit_profit_bps > Decimal::ZERO {
+                    if let Some(entry_bps) = self.actual_entry_basis_bps() {
+                        let profit_floor_bps = entry_bps
+                            + self.config.roundtrip_fees_bps
+                            + self.config.min_exit_profit_bps;
+                        if eff_rev_exit_bps < profit_floor_bps {
+                            eff_rev_exit_bps = profit_floor_bps;
+                        }
+                    }
+                }
+                let denom = Decimal::ONE + eff_rev_exit_bps / bps_denom;
+                if denom > Decimal::ZERO {
+                    let target_buy = quantize_price(bn.bid_price / denom, tick, false);
+                    let q_buy = target_buy.min(hl.ask_price - tick);
+                    if q_buy > Decimal::ZERO && q_buy >= hl.bid_price - max_dist {
+                        let base_chunk = self
+                            .compute_chunk_qty(hl.bid_price)
+                            .max(self.config.hl_step_size);
+                        let exit_qty =
+                            quantize_qty(base_chunk.min(pos_hl.abs()), self.config.hl_step_size);
+                        if exit_qty > Decimal::ZERO {
+                            return Some(DesiredQuote {
+                                side: OrderSide::Buy,
+                                price: q_buy,
+                                qty: exit_qty,
+                                is_entry: false,
+                                reduce_only: true,
+                            });
+                        }
+                    }
+                }
             }
         }
 
         // =========================================================================
-        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat positions only, outside blackout)
+        // PRIORITY 2: ENTER NEW POSITIONS (STRICT: Flat, outside blackout/cooldown/anomaly)
         // =========================================================================
-        if in_blackout {
+        if in_blackout || wall_ms < self.jump_pause_until_ms || self.is_entry_spread_anomalous() {
             return None;
         }
         let is_flat = pos_bn.is_zero() && pos_hl.is_zero();
@@ -646,11 +807,27 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             return None;
         }
 
+        let (allow_mode1, allow_mode2) = if self.config.adaptive_baseline {
+            if let Some(ema_dec) = self.ema_basis_bps.and_then(|e| Decimal::try_from(e).ok()) {
+                (
+                    self.latest_mid_basis_bps >= ema_dec,
+                    self.latest_mid_basis_bps < ema_dec,
+                )
+            } else {
+                (true, true)
+            }
+        } else {
+            (true, true)
+        };
+        let depth_mult = self.config.min_hl_depth_multiplier;
+
         // 2A: Mode 1 Entry (ShortSpread: Long HL Maker + Short BN Taker) -> HL Maker Buy
-        {
+        if allow_mode1 {
             let entry_qty = self.compute_chunk_qty(hl.bid_price);
+            let bn_bid_ok = depth_mult <= Decimal::ZERO || bn.bid_qty >= entry_qty * depth_mult;
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
+                && bn_bid_ok
                 && mom.down_impulse_bps >= -self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
@@ -673,10 +850,12 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         }
 
         // 2B: Mode 2 Entry (LongSpread: Short HL Maker + Long BN Taker) -> HL Maker Sell
-        if self.config.enable_reverse_arb {
+        if self.config.enable_reverse_arb && allow_mode2 {
             let entry_qty = self.compute_chunk_qty(hl.ask_price);
+            let bn_ask_ok = depth_mult <= Decimal::ZERO || bn.ask_qty >= entry_qty * depth_mult;
             if entry_qty > Decimal::ZERO
                 && entry_qty <= self.config.max_position_qty
+                && bn_ask_ok
                 && mom.up_impulse_bps <= self.config.extreme_jump_bps
                 && self.risk.can_open_entry(entry_qty, pos_hl, pos_bn).is_ok()
             {
@@ -705,6 +884,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
         &mut self,
         desired: Option<DesiredQuote>,
         now_ms: u64,
+        in_graceful_exit: bool,
     ) -> Result<(), anyhow::Error> {
         let tick = self.config.hl_tick_size;
 
@@ -719,7 +899,21 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                 }
             }
             (Some(active), Some(want)) => {
-                let price_changed = (active.price - want.price).abs() >= tick;
+                let more_passive = match active.side {
+                    OrderSide::Buy => want.price < active.price,
+                    OrderSide::Sell => want.price > active.price,
+                };
+                let chase_threshold = if in_graceful_exit {
+                    tick
+                } else {
+                    Decimal::from(self.config.reprice_threshold_ticks.max(1)) * tick
+                };
+                let price_diff = (active.price - want.price).abs();
+                let price_changed = if more_passive {
+                    price_diff >= tick
+                } else {
+                    price_diff >= chase_threshold
+                };
                 let side_changed = active.side != want.side || active.is_entry != want.is_entry;
                 if (side_changed || price_changed)
                     && now_ms.saturating_sub(self.last_place_ms) >= self.config.reprice_cooldown_ms
@@ -728,6 +922,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
                         oid = active.oid,
                         old_px = %active.price,
                         new_px = %want.price,
+                        more_passive = more_passive,
                         "Repricing HL Maker order (cancel-first)"
                     );
                     self.spawn_cancel_active_hl_order("reprice").await;
@@ -1659,6 +1854,7 @@ impl<E: ExecutionClient + ?Sized + 'static> HlMakerBnTakerEngine<E> {
             return Ok(());
         }
         self.first_open_wall_ms = None;
+        self.in_graceful_exit = false;
         if !self.round.active {
             return Ok(());
         }
